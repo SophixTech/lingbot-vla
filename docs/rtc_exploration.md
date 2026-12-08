@@ -49,6 +49,22 @@ fixed noise sample and the target action; the final output is clamped to the
 known action exactly. Without both optional arguments, sampling is unchanged.
 CPU tests cover masking, final constraints, and invalid inputs. A local GPU
 smoke test loaded the CrossbeltFeed checkpoint and confirmed finite `(1,50,55)`
-output with the constrained prefix preserved. This is an inpainting primitive,
-not yet a full RTC system: the deployment adapter does not supply committed
-actions or latency-aligned masks, and no robot commands were sent.
+output with the constrained prefix preserved. This is an inpainting primitive;
+no robot commands were sent.
+
+## Experimental deployment bridge
+
+The deployment policy accepts `rtc_known_actions` on an observation as a raw
+absolute `(prefix_steps, 16)` array for the package_a2d mapping. It applies the
+checkpoint's state subtraction and normalization, fills the model's 55-D slots,
+and passes a mask into the sampler. After unnormalization, the raw prefix is
+restored exactly because BF16 round trips can otherwise differ by a few
+milliradians. Observations without the field retain the original path.
+
+The separate Open-RAIL `experiment/rtc-v2` worktree constructs this field from
+successful command submissions and the currently fitted future trajectory.
+Its timing is an estimate based on PC monotonic time and configured inference
+latency, not a hardware acknowledgement. The switch is disabled by default.
+The local step31000 checkpoint produced finite `(50, 16)` output with an exact
+two-step raw prefix in an offline GPU test. Compiled RTC, changing observations,
+control timing, and task quality have not been validated.

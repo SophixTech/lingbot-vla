@@ -100,6 +100,8 @@ class PolicyPreprocessMixin:
         use_compile: bool = False,
         capture_time: bool = False,
         sample_compile_fn: callable = None,
+        known_actions=None,
+        known_mask=None,
     ) -> Tensor:
         """Run one model forward for a batch of already-transformed observations.
 
@@ -120,6 +122,9 @@ class PolicyPreprocessMixin:
         lang_masks = observation["lang_masks"]
         state = observation["state"]
         image_grid_thw = observation.get("image_grid_thw", None)
+
+        if capture_time and known_actions is not None:
+            raise ValueError('RTC capture_time benchmark is not supported; use regular inference timing')
 
         has_batch_dim = img_masks.ndim >= 2
         if not has_batch_dim:
@@ -162,6 +167,10 @@ class PolicyPreprocessMixin:
                 gpu_times = [starts[i].elapsed_time(ends[i]) for i in range(iters)]
                 print(f"sample_actions avg time: {sum(gpu_times)/len(gpu_times):.4f} ms, min time: {min(gpu_times):.4f} ms, max time: {max(gpu_times):.4f} ms")
         else:
+            rtc_kwargs = {}
+            if known_actions is not None:
+                rtc_kwargs = dict(known_actions=known_actions.to(device=device, dtype=dtype),
+                                  known_mask=known_mask.to(device=device))
             actions = sample_compile_fn(
                             images.to(dtype=dtype, device=device),
                             img_masks.to(device=device),
@@ -169,6 +178,7 @@ class PolicyPreprocessMixin:
                             lang_masks.to(device=device),
                             state.to(dtype=dtype, device=device),
                             image_grid_thw=self._to_device_image_grid_thw(image_grid_thw, device),
+                            **rtc_kwargs,
             )
 
         delta_time = time.time() - s1
@@ -413,6 +423,53 @@ class LingbotVLAv2Server:
             observation['state'] = observation['state'].to(torch.bfloat16)
         return observation
 
+    def _prepare_rtc_input(self, observation, applied):
+        """Map a raw absolute 16-D committed prefix to normalized model slots."""
+        prefix = observation.get('rtc_known_actions')
+        if prefix is None:
+            return None
+        prefix = torch.as_tensor(prefix, dtype=torch.float32)
+        if prefix.ndim != 2 or prefix.shape[1] != 16 or not 0 < prefix.shape[0] <= self.config.chunk_size:
+            raise ValueError('RTC prefix must have shape (1..chunk_size, 16)')
+        if not torch.isfinite(prefix).all():
+            raise ValueError('RTC prefix must be finite')
+        transform = self.vla.feature_transform
+        raw_state = torch.as_tensor(observation['observation.state'], dtype=torch.float32)
+        raw_features = {key: torch.as_tensor(value) if isinstance(value, np.ndarray) else value
+                        for key, value in observation.items() if key in transform.org_features['images']}
+        raw_features.update({'action': prefix, 'observation.state': raw_state})
+        converted = transform.convert_features(raw_features, w_action=True)
+        for key in transform.actions:
+            if transform.action_subtract_state[key]:
+                if transform.action_relative_type.get(key) not in (None, 'none'):
+                    raise ValueError('RTC prototype supports joint-angle deltas only')
+                state_key = key.replace('action.', 'observation.state.')
+                converted[key] = converted[key] - converted[state_key]
+        converted = transform.normalizer.normalize(converted)
+        slots = []
+        mask_slots = []
+        for joint in transform.feature_config.joints:
+            key = f'action.{joint}'
+            width = transform.feature_config.joints_max_dim[joint]
+            value = converted.get(key)
+            if value is None:
+                slots.append(torch.zeros(prefix.shape[0], width))
+                mask_slots.append(torch.zeros(width, dtype=torch.bool))
+            else:
+                slots.append(F.pad(value, (0, width - value.shape[-1])))
+                mask_slots.append(F.pad(torch.ones(value.shape[-1], dtype=torch.bool),
+                                        (0, width - value.shape[-1])))
+        values = F.pad(torch.cat(slots, dim=-1),
+                       (0, self.config.max_action_dim - sum(x.shape[-1] for x in slots)))
+        dims = F.pad(torch.cat(mask_slots), (0, self.config.max_action_dim - sum(x.numel() for x in mask_slots)))
+        known = torch.zeros(self.config.chunk_size, self.config.max_action_dim)
+        mask = torch.zeros_like(known, dtype=torch.bool)
+        known[:prefix.shape[0]] = values
+        mask[:prefix.shape[0]] = dims
+        if not torch.equal(mask[0], applied['action_joint_mask']):
+            raise ValueError('RTC action layout differs from model action layout')
+        return known, mask
+
     @staticmethod
     def _pad_and_stack_tensors(values):
         shapes = [tuple(value.shape) for value in values]
@@ -439,6 +496,9 @@ class LingbotVLAv2Server:
         if not isinstance(observations, (list, tuple)) or len(observations) == 0:
             raise ValueError("batch observation must be a non-empty list")
         applied = [self._prepare_model_input(obs) for obs in observations] # bsize, dict{key }
+        rtc_inputs = [self._prepare_rtc_input(obs, item) for obs, item in zip(observations, applied)]
+        if any(value is not None for value in rtc_inputs) and not all(value is not None for value in rtc_inputs):
+            raise ValueError('RTC batch must provide constraints for every observation')
         batch_observation = {}
         for key in applied[0].keys():
             values = [item[key] for item in applied]
@@ -454,9 +514,17 @@ class LingbotVLAv2Server:
             self.use_compile,
             capture_time=False,
             sample_compile_fn = self.sample_actions_fn,
+            known_actions=torch.stack([value[0] for value in rtc_inputs]) if rtc_inputs[0] is not None else None,
+            known_mask=torch.stack([value[1] for value in rtc_inputs]) if rtc_inputs[0] is not None else None,
         )
         
         unnormalized_actions = self._unapply_batched_actions(applied, actions)
+        if rtc_inputs[0] is not None:
+            if list(self.action_key) != ['action']:
+                raise ValueError('RTC raw output clamping currently supports only the A2D action layout')
+            for index, observation in enumerate(observations):
+                prefix = np.asarray(observation['rtc_known_actions'], dtype=np.float32)
+                unnormalized_actions['action'][index, :len(prefix)] = prefix
         if return_normalized:
             return unnormalized_actions, actions
         return unnormalized_actions
