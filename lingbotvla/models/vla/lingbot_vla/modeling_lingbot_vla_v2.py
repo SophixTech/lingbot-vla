@@ -926,6 +926,8 @@ class FlowMatchingV2(FlowMatchingV1):
         state,
         noise=None,
         image_grid_thw=None,
+        known_actions=None,
+        known_mask=None,
     ) -> Tensor:
         """Do a full Qwen3-VL inference forward and compute the action."""
         bsize = state.shape[0]
@@ -939,6 +941,9 @@ class FlowMatchingV2(FlowMatchingV1):
                 self.config.max_action_dim,
             )
             noise = torch.randn(actions_shape, device=device, dtype=dtype)
+
+        from .rtc_conditioning import apply_rtc_conditioning, prepare_rtc_conditioning
+        rtc_conditioning = prepare_rtc_conditioning(noise, known_actions, known_mask)
 
         (
             prefix_embs,
@@ -987,6 +992,7 @@ class FlowMatchingV2(FlowMatchingV1):
         while time >= -dt / 2:
             count += 1
             expanded_time = time.expand(bsize)
+            x_t = apply_rtc_conditioning(x_t, time, rtc_conditioning)
             v_t = predict_velocity_fn(
                 state,
                 prefix_pad_masks,
@@ -998,6 +1004,7 @@ class FlowMatchingV2(FlowMatchingV1):
 
             x_t += dt * v_t
             time += dt
+        x_t = apply_rtc_conditioning(x_t, time, rtc_conditioning)
         print(f"Denoise {count} steps")
         return x_t
 

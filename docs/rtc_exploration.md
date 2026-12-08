@@ -39,3 +39,16 @@ Merge model-side commits into `zzc-dev-lingbotV2` only after the offline tests
 and benchmark are reviewable. Keep the Open-RAIL deployment branch independently
 deployable; integrate the corresponding adapter commit after the model API is
 stable.
+
+## First prototype
+
+`FlowMatchingV2.sample_actions` now accepts optional `known_actions` and
+`known_mask` tensors in the model's normalized `(batch, 50, 55)` action layout.
+At every flow step, known positions are put on the straight path between one
+fixed noise sample and the target action; the final output is clamped to the
+known action exactly. Without both optional arguments, sampling is unchanged.
+CPU tests cover masking, final constraints, and invalid inputs. A local GPU
+smoke test loaded the CrossbeltFeed checkpoint and confirmed finite `(1,50,55)`
+output with the constrained prefix preserved. This is an inpainting primitive,
+not yet a full RTC system: the deployment adapter does not supply committed
+actions or latency-aligned masks, and no robot commands were sent.
