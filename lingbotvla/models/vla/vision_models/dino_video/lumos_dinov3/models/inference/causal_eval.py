@@ -67,6 +67,7 @@ class CausalEvalAdapter(nn.Module):
             [x],
             fps_groups=fps_groups,
             return_intermediate=blocks_to_take,
+            intermediate_only=True,
         )
         if packed.intermediate_tokens is None or packed.shapes is None or packed.crops_per_shape is None:
             raise RuntimeError("forward_features_packed did not return intermediate metadata")
@@ -102,9 +103,11 @@ class CausalEvalAdapter(nn.Module):
             patches = raw_patches.reshape(bsz, t * hp * wp, dim)
 
             if norm:
-                pooled_cls = cls_norm(pooled_cls)
-                per_frame_cls = cls_norm(per_frame_cls)
-                if self.backbone.n_storage_tokens > 0:
+                if return_class_token:
+                    pooled_cls = cls_norm(pooled_cls)
+                    if return_frame_class_tokens:
+                        per_frame_cls = cls_norm(per_frame_cls)
+                if return_extra_tokens and self.backbone.n_storage_tokens > 0:
                     storage = cls_norm(storage)
                 patches = self.backbone.norm(patches)
 

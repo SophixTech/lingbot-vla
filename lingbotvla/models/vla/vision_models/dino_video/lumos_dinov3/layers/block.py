@@ -237,12 +237,20 @@ class SelfAttentionBlock(nn.Module):
         total_tokens = qkv.shape[0]
 
         qkv = qkv.reshape(total_tokens, 3, num_heads, head_dim)
-        q, k, v = qkv.unbind(1)
+        if (getattr(self, "_pack_frozen_rope", False) and not torch.is_grad_enabled()
+                and qkv.is_cuda and qkv.is_contiguous() and qkv.dtype == torch.bfloat16
+                and rope_sin.dtype == rope_cos.dtype == torch.float32
+                and rope_sin.shape == rope_cos.shape == (total_tokens, head_dim)
+                and head_dim % 2 == 0 and qkv.numel() < 2**31):
+            from .packed_rope import pack_rotary
+            q, k, v = pack_rotary(qkv, rope_sin, rope_cos)
+        else:
+            q, k, v = qkv.unbind(1)
 
-        q_dtype, k_dtype = q.dtype, k.dtype
-        rope_dtype = rope_sin.dtype
-        q = rope_apply(q.to(rope_dtype), rope_sin.unsqueeze(-2), rope_cos.unsqueeze(-2)).to(q_dtype)
-        k = rope_apply(k.to(rope_dtype), rope_sin.unsqueeze(-2), rope_cos.unsqueeze(-2)).to(k_dtype)
+            q_dtype, k_dtype = q.dtype, k.dtype
+            rope_dtype = rope_sin.dtype
+            q = rope_apply(q.to(rope_dtype), rope_sin.unsqueeze(-2), rope_cos.unsqueeze(-2)).to(q_dtype)
+            k = rope_apply(k.to(rope_dtype), rope_sin.unsqueeze(-2), rope_cos.unsqueeze(-2)).to(k_dtype)
 
         if self.attention_mode == "flex_block_causal":
             from lingbotvla.models.vla.vision_models.dino_video.lumos_dinov3.layers.flex_attention_packed import flex_attention_block_causal

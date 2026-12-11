@@ -391,6 +391,7 @@ def main():
         moe_implementation=getattr(args.model, 'moe_implementation', None),
     )
     use_depth_align = True if args.train.align_params != {} else False
+    enable_depth_supervision = use_depth_align and args.train.align_params.get('enable_depth_supervision', True)
     use_future_depth = args.train.align_params.get('depth', {}).get('use_future_depth', False)
     use_future_video = use_depth_align and args.train.align_params.get('use_future_video', False)
     depth_model_type = None
@@ -410,16 +411,19 @@ def main():
             ),
         )
     if use_depth_align:
-        depth_model_type = args.train.align_params['depth']['model_type']
-        if depth_model_type != 'MoRGBD':
-            raise ValueError(f"Only MoRGBD depth distillation is supported, got {depth_model_type!r}.")
-        depth_loss_weight = args.train.align_params.get("depth_loss_weight", 1.0)
-        future_depth_loss_weight = args.train.align_params.get("future_depth_loss_weight", 1.0)
-        print('====Loading Depth Model====')
-        moge_model, morgbd_model = build_depth_model(args.train.align_params)
-        if args.train.use_compile:
-            moge_model = torch.compile(moge_model)
-            morgbd_model = torch.compile(morgbd_model)
+        if enable_depth_supervision:
+            depth_model_type = args.train.align_params['depth']['model_type']
+            if depth_model_type != 'MoRGBD':
+                raise ValueError(f"Only MoRGBD depth distillation is supported, got {depth_model_type!r}.")
+            depth_loss_weight = args.train.align_params.get("depth_loss_weight", 1.0)
+            future_depth_loss_weight = args.train.align_params.get("future_depth_loss_weight", 1.0)
+            print('====Loading Depth Model====')
+            moge_model, morgbd_model = build_depth_model(args.train.align_params)
+            if args.train.use_compile:
+                moge_model = torch.compile(moge_model)
+                morgbd_model = torch.compile(morgbd_model)
+        else:
+            logger.info_rank0('Depth supervision disabled: skip depth teacher loading and target generation; keep video alignment.')
         if 'visual_dir' not in args.train.align_params or not args.train.align_params['visual_dir']:
             args.train.align_params['visual_dir'] = os.path.join(args.train.output_dir, 'images')
         os.makedirs(args.train.align_params['visual_dir'], exist_ok=True)
@@ -826,10 +830,11 @@ def main():
                         depth_start_time = time.time()
                         pil_images = micro_batch.pop('pil_images', None)
                         future_pil_images = micro_batch.pop('future_pil_images', None) if (use_future_depth or use_future_video) else None
-                        with torch.autocast("cuda", dtype=torch.bfloat16):
-                            depth_targets, cls_token = get_depth_target(depth_model_type, (moge_model, morgbd_model), pil_images)
-                            if use_future_depth:
-                                future_depth_targets, future_cls_token = get_depth_target(depth_model_type, (moge_model, morgbd_model), future_pil_images)
+                        if enable_depth_supervision:
+                            with torch.autocast("cuda", dtype=torch.bfloat16):
+                                depth_targets, cls_token = get_depth_target(depth_model_type, (moge_model, morgbd_model), pil_images)
+                                if use_future_depth:
+                                    future_depth_targets, future_cls_token = get_depth_target(depth_model_type, (moge_model, morgbd_model), future_pil_images)
                         if use_future_video:
                             with torch.autocast("cuda", dtype=torch.bfloat16):
                                 future_video_target_bundle = get_video_target(

@@ -499,7 +499,6 @@ class FlowMatchingV2(FlowMatchingV1):
 
         self.config.align_params = getattr(self.config, "align_params", None) or {}
         if self.config.align_params != {}:
-            self.steps = 0
             self.use_depth_align = True
             self.init_depth_heads(self.config.align_params)
             self.use_future_video = self.config.align_params.get("use_future_video", False)
@@ -834,9 +833,15 @@ class FlowMatchingV2(FlowMatchingV1):
         )
         align_metrics = {}
         if self.config.align_params != {}:
-            loss_depth, loss_future_depth, depth_preds, future_depth_preds = self.depth_emb_forward(outputs_embeds, depth_targets, img_masks,future_depth_targets,)
-            loss_depth = loss_depth * self.config.align_params["depth_loss_weight"]
-            loss_future_depth = loss_future_depth * self.config.align_params.get("future_depth_loss_weight", 1.0)
+            # Keep shared query tokens and checkpoint structure for video alignment,
+            # while skipping both depth prediction heads and their auxiliary losses.
+            if self.config.align_params.get("enable_depth_supervision", True):
+                loss_depth, loss_future_depth, depth_preds, future_depth_preds = self.depth_emb_forward(outputs_embeds, depth_targets, img_masks,future_depth_targets,)
+                loss_depth = loss_depth * self.config.align_params["depth_loss_weight"]
+                loss_future_depth = loss_future_depth * self.config.align_params.get("future_depth_loss_weight", 1.0)
+            else:
+                loss_depth = loss_future_depth = 0
+                depth_preds = future_depth_preds = None
             loss_future_video = 0
             future_video_preds = None
             current_video_preds = None
@@ -877,7 +882,6 @@ class FlowMatchingV2(FlowMatchingV1):
                 align_metrics["align/future_video_loss_weighted"] = (loss_video * video_weight).detach()
                 align_metrics["align/video_loss"] = video_total_loss.detach()
                 align_metrics["align/video_loss_weighted"] = loss_future_video.detach()
-            self.steps += 1
         else:
             loss_depth = 0
             loss_future_depth = 0
