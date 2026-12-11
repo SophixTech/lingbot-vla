@@ -299,6 +299,10 @@ class DistributedMuon(Optimizer):
             "adjust_lr_fn": adjust_lr_fn,
         }
         super().__init__(params, defaults)
+        self.cuda_update_graph = None
+        if os.environ.get("LINGBOT_MUON_CUDA_GRAPH") == "1":
+            from .muon_cuda_graph import MuonCUDAGraph
+            self.cuda_update_graph = MuonCUDAGraph()
         self.bulk_updates = os.environ.get("LINGBOT_MUON_FOREACH") == "1"
         self.partition_tails = os.environ.get("LINGBOT_MUON_PARTITION_TAILS") == "1"
         self.max_group_size = int(os.environ.get("LINGBOT_MUON_2D_GROUP_SIZE", _MEGABATCH_MAX_GROUP_SIZE))
@@ -323,6 +327,13 @@ class DistributedMuon(Optimizer):
             with torch.enable_grad():
                 loss = closure()
 
+        if self.cuda_update_graph is None:
+            self._update_parameters()
+        else:
+            self.cuda_update_graph.step(self, self._update_parameters)
+        return loss
+
+    def _update_parameters(self):
         for group in self.param_groups:
             lr = float(group["lr"])
             weight_decay = float(group["weight_decay"])
@@ -427,8 +438,6 @@ class DistributedMuon(Optimizer):
                 if weight_decay != 0.0:
                     p_local.mul_(1 - lr * weight_decay)
                 p_local.add_(ortho_local.to(dtype=p_local.dtype), alpha=-adjusted_lr)
-
-        return loss
 
     def _step_moe_local_batch(self, params: List[Tensor], config: dict) -> None:
         """Batch independent local expert matrices, bounding temporary storage."""

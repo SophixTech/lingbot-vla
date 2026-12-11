@@ -1350,7 +1350,11 @@ def main():
     if args.train.global_rank == 0:
         writer.close()
     torch.cuda.synchronize()
-    # release memory
+    # Captured collectives keep the NCCL communicator live until graph reset.
+    for inner in getattr(optimizer, "optimizers", (optimizer,)):
+        graph = getattr(inner, "cuda_update_graph", None)
+        if graph is not None:
+            graph.close()
     del optimizer, lr_scheduler
     helper.empty_cache()
     if endpoint_probe_dir:
