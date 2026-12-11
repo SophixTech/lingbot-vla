@@ -1,4 +1,6 @@
 from logging import raiseExceptions
+import os
+from lingbotvla.ops.topk_gather import GatherTopKScores
 import einops
 import numpy as np
 import torch
@@ -225,6 +227,7 @@ class Qwen2TokenMoeBlock(nn.Module):
         super().__init__()
         self.num_experts = config.num_experts
         self.top_k = config.num_experts_per_tok
+        self.use_topk_gather = os.environ.get("LINGBOT_UNIQUE_ROUTER_BACKWARD") == "1"
         self.norm_topk_prob = config.norm_topk_prob
 
         # Loss-free balancing support. With zero correction bias this is
@@ -291,7 +294,10 @@ class Qwen2TokenMoeBlock(nn.Module):
 
         scores_for_choice = routing_scores + self.e_score_correction_bias.unsqueeze(0)
         _, selected_experts = torch.topk(scores_for_choice, self.top_k, dim=-1)
-        routing_weights = routing_scores.gather(1, selected_experts)
+        if self.use_topk_gather:
+            routing_weights = GatherTopKScores.apply(routing_scores, selected_experts)
+        else:
+            routing_weights = routing_scores.gather(1, selected_experts)
         if self.training:
             _update_moe_runtime_stats(self, routing_weights, selected_experts)
         if self.norm_topk_prob:
