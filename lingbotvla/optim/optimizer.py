@@ -16,6 +16,7 @@
 # limitations under the License.
 
 
+import os
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -315,16 +316,27 @@ def build_muon_optimizer(
 
     inner_opts: List[Optimizer] = [muon_opt]
     if adamw_groups:
-        foreach = not is_torch_npu_available()
+        fused = os.environ.get("LINGBOT_FUSED_ADAMW") == "1"
+        foreach = not fused and not is_torch_npu_available()
         adamw_opt = AdamW(
             adamw_groups,
             lr=lr,
             betas=adamw_betas,
             eps=adamw_eps,
             weight_decay=weight_decay,
-            fused=False,
+            fused=fused,
             foreach=foreach,
         )
+        if fused:
+            # The original checkpoint used foreach. Select the CUDA backend
+            # before PyTorch restores the scalar step tensors to their devices.
+            def use_fused_groups(_optimizer, state):
+                return {**state, "param_groups": [
+                    {**group, "fused": True, "foreach": False}
+                    for group in state["param_groups"]
+                ]}
+
+            adamw_opt.register_load_state_dict_pre_hook(use_fused_groups)
         inner_opts.append(adamw_opt)
 
     return CombinedOptimizer(inner_opts)

@@ -10,6 +10,7 @@ with one batched NS pass, and scattered back locally.
 
 from collections import defaultdict
 import math
+import os
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import torch
@@ -298,6 +299,12 @@ class DistributedMuon(Optimizer):
             "adjust_lr_fn": adjust_lr_fn,
         }
         super().__init__(params, defaults)
+        self.bulk_updates = os.environ.get("LINGBOT_MUON_FOREACH") == "1"
+        self.partition_tails = os.environ.get("LINGBOT_MUON_PARTITION_TAILS") == "1"
+        self.max_group_size = int(os.environ.get("LINGBOT_MUON_2D_GROUP_SIZE", _MEGABATCH_MAX_GROUP_SIZE))
+        if self.max_group_size < 1:
+            raise ValueError("Muon 2D group size must be positive")
+        self.group_local_experts = os.environ.get("LINGBOT_MUON_GROUP_EXPERTS") == "1"
 
         for group in self.param_groups:
             for p in group["params"]:
@@ -343,6 +350,7 @@ class DistributedMuon(Optimizer):
             # skip the actual update for grad=None params inside the batch.
             fsdp_2d_groups: Dict[tuple, List[Tensor]] = defaultdict(list)
             other_params: List[Tuple[Tensor, str]] = []
+            moe_local_groups: Dict[tuple, List[Tensor]] = defaultdict(list)
 
             for p in group["params"]:
                 kind = _classify_param(p)
@@ -357,12 +365,20 @@ class DistributedMuon(Optimizer):
                         raise RuntimeError("DistributedMuon does not support complex parameters")
                     if p.grad.is_sparse:
                         raise RuntimeError("DistributedMuon does not support sparse gradients")
-                    other_params.append((p, kind))
+                    if self.group_local_experts and kind == _KIND_MOE_LOCAL_3D:
+                        local = p.to_local()
+                        key = (tuple(local.shape), local.dtype, local.device)
+                        moe_local_groups[key].append(p)
+                    else:
+                        other_params.append((p, kind))
 
             # --- Mega-batch path for FSDP_GATHER_2D ---
             # Sort by key to guarantee identical ordering across all ranks.
             for _key in sorted(fsdp_2d_groups.keys()):
                 self._step_megabatch(fsdp_2d_groups[_key], group_config)
+
+            for params in moe_local_groups.values():
+                self._step_moe_local_batch(params, group_config)
 
             # --- Per-param fallback for remaining kinds ---
             # Operate on local tensors to avoid DTensor dispatch issues
@@ -414,6 +430,47 @@ class DistributedMuon(Optimizer):
 
         return loss
 
+    def _step_moe_local_batch(self, params: List[Tensor], config: dict) -> None:
+        """Batch independent local expert matrices, bounding temporary storage."""
+        local = params[0].to_local()
+        experts, rows, cols = local.shape
+        # Conservative allowance for FP32 updates and BF16 NS intermediates,
+        # including Gram matrices. A single parameter is always processed.
+        matrix_elements = experts * rows * cols
+        gram_elements = experts * min(rows, cols) ** 2
+        estimated_bytes = 8 * matrix_elements + 6 * gram_elements
+        chunk_size = max(1, min(4, (256 * 1024 * 1024) // max(1, estimated_bytes)))
+        momentum = config["momentum"]
+        lr = config["lr"]
+        decay = config["weight_decay"]
+        adjusted_lr = _adjust_lr(lr, config["adjust_lr_fn"], params[0].shape[-2:])
+
+        for start in range(0, len(params), chunk_size):
+            chunk = params[start:start + chunk_size]
+            updates = []
+            for p in chunk:
+                state = self.state[p]
+                if "momentum_buffer" not in state:
+                    state["momentum_buffer"] = torch.zeros_like(p, memory_format=torch.preserve_format)
+                buf = state["momentum_buffer"]
+                buf_local = buf.to_local() if isinstance(buf, DTensor) else buf
+                grad = p.grad
+                grad_local = grad.to_local() if isinstance(grad, DTensor) else grad
+                buf_local.lerp_(grad_local, 1 - momentum)
+                direction_input = grad_local.lerp(buf_local, momentum) if config["nesterov"] else buf_local
+                updates.append(direction_input.to(torch.bfloat16))
+
+            # Concatenation preserves each expert's matrix and reduction axes.
+            stacked = torch.cat(updates, dim=0) if len(updates) > 1 else updates[0]
+            del updates
+            ortho = batched_newton_schulz(stacked, config["ns_coefficients"], config["ns_steps"], config["eps"])
+            for i, p in enumerate(chunk):
+                p_local = p.to_local()
+                direction = ortho.narrow(0, i * experts, experts)
+                if decay != 0.0:
+                    p_local.mul_(1 - lr * decay)
+                p_local.add_(direction.to(dtype=p_local.dtype), alpha=-adjusted_lr)
+
     def _step_megabatch(self, params: List[Tensor], config: dict) -> None:
         """Process a batch of same-shape FSDP_GATHER_2D params with batched comms + NS."""
         N = len(params)
@@ -436,8 +493,8 @@ class DistributedMuon(Optimizer):
         adjusted_lr = _adjust_lr(lr, adjust_lr_fn, lr_shape)
 
         # Process in sub-batches to bound peak memory
-        for batch_start in range(0, N, _MEGABATCH_MAX_GROUP_SIZE):
-            batch_params = params[batch_start:batch_start + _MEGABATCH_MAX_GROUP_SIZE]
+        for batch_start in range(0, N, self.max_group_size):
+            batch_params = params[batch_start:batch_start + self.max_group_size]
             self._step_megabatch_chunk(
                 batch_params, momentum, nesterov, ns_coefficients, ns_steps,
                 eps, lr, weight_decay, adjusted_lr, pg, world_size, rank, shard_dim,
@@ -464,36 +521,54 @@ class DistributedMuon(Optimizer):
         # This avoids issues with torch.compile which may produce non-DTensor grads.
         # Params with grad=None contribute zeros (they must still participate in
         # the collective to keep all ranks in sync).
-        local_updates: List[Tensor] = []
-        has_grad: List[bool] = []
-        for p in params:
-            if p.grad is None:
-                # No grad — contribute zeros to the collective
-                p_local = p.to_local() if isinstance(p, DTensor) else p
-                local_updates.append(torch.zeros_like(p_local))
-                has_grad.append(False)
-                continue
+        bulk = self.bulk_updates and len(params) > 1 and all(p.grad is not None for p in params)
+        if bulk:
+            grads, buffers = [], []
+            for p in params:
+                state = self.state[p]
+                if "momentum_buffer" not in state:
+                    state["momentum_buffer"] = torch.zeros_like(p, memory_format=torch.preserve_format)
+                buf = state["momentum_buffer"]
+                buffers.append(buf.to_local() if isinstance(buf, DTensor) else buf)
+                grads.append(p.grad.to_local() if isinstance(p.grad, DTensor) else p.grad)
+            torch._foreach_lerp_(buffers, grads, 1 - momentum)
+            directions = torch._foreach_lerp(grads, buffers, momentum) if nesterov else buffers
+            stacked_local = grads[0].new_empty((len(params), *grads[0].shape), dtype=torch.bfloat16)
+            torch._foreach_copy_(stacked_local.unbind(), directions)
+            del directions, grads, buffers
+        else:
+            local_updates: List[Tensor] = []
+            has_grad: List[bool] = []
+            for p in params:
+                if p.grad is None:
+                    # No grad — contribute zeros to the collective
+                    p_local = p.to_local() if isinstance(p, DTensor) else p
+                    local_updates.append(torch.zeros_like(p_local, dtype=torch.bfloat16))
+                    has_grad.append(False)
+                    continue
 
-            has_grad.append(True)
-            state = self.state[p]
-            if "momentum_buffer" not in state:
-                state["momentum_buffer"] = torch.zeros_like(p, memory_format=torch.preserve_format)
-            buf = state["momentum_buffer"]
+                has_grad.append(True)
+                state = self.state[p]
+                if "momentum_buffer" not in state:
+                    state["momentum_buffer"] = torch.zeros_like(p, memory_format=torch.preserve_format)
+                buf = state["momentum_buffer"]
 
-            buf_local = buf.to_local() if isinstance(buf, DTensor) else buf
-            grad_local = p.grad.to_local() if isinstance(p.grad, DTensor) else p.grad
+                buf_local = buf.to_local() if isinstance(buf, DTensor) else buf
+                grad_local = p.grad.to_local() if isinstance(p.grad, DTensor) else p.grad
 
-            buf_local.lerp_(grad_local, 1 - momentum)
-            if nesterov:
-                update_local = grad_local.lerp(buf_local, momentum)
-            else:
-                update_local = buf_local.clone()
+                buf_local.lerp_(grad_local, 1 - momentum)
+                if nesterov:
+                    update_local = grad_local.lerp(buf_local, momentum)
+                else:
+                    update_local = buf_local.clone()
 
-            local_updates.append(update_local)
+                # Newton-Schulz starts by converting each complete update to BF16.
+                # The exchange only permutes rows, so this cast commutes with it.
+                local_updates.append(update_local.to(torch.bfloat16))
 
-        # Phase 2: Stack and batched all-gather
-        stacked_local = torch.stack(local_updates, dim=0)  # [N, local_M, K]
-        del local_updates
+            # Phase 2: Stack and batched all-gather
+            stacked_local = torch.stack(local_updates, dim=0)  # [N, local_M, K]
+            del local_updates
 
         gather_dim = shard_dim + 1  # +1 for the batch dim we prepended
         original_local_size = stacked_local.size(gather_dim)
@@ -513,33 +588,76 @@ class DistributedMuon(Optimizer):
             pad_spec[pad_idx + 1] = pad_amount
             stacked_local = torch.nn.functional.pad(stacked_local, pad_spec)
 
-        gather_list = [torch.empty_like(stacked_local) for _ in range(world_size)]
-        dist.all_gather(gather_list, stacked_local.contiguous(), group=pg)
-        del stacked_local
+        # Some layer families end in four matrices on eight ranks. Pad the
+        # matrix count, never the rows, to distribute the final NS batch too.
+        if (self.partition_tails and len(params) > 1 and shard_dim == 0
+                and global_dim_size % world_size == 0 and dist.get_backend(pg) == "nccl"):
+            extra = -len(params) % world_size
+            if extra:
+                stacked_local = torch.nn.functional.pad(stacked_local, (0, 0, 0, 0, 0, extra))
 
-        # Reconstruct full global tensor, stripping per-rank padding if needed.
-        remainder = global_dim_size % world_size
-        if remainder == 0:
-            stacked_full = torch.cat(gather_list, dim=gather_dim)
+        even_row_partition = (
+            shard_dim == 0
+            and global_dim_size % world_size == 0
+            and stacked_local.size(0) % world_size == 0
+            and dist.get_backend(pg) == "nccl"
+        )
+        if even_row_partition:
+            # Assign each rank distinct complete matrices. The first exchange
+            # collects every row shard for its matrices; the second returns each
+            # orthogonalized row shard to the rank that owns the parameter.
+            count, local_rows, columns = stacked_local.shape
+            owned_count = count // world_size
+            received = torch.empty_like(stacked_local)
+            dist.all_to_all_single(received, stacked_local.contiguous(), group=pg)
+            del stacked_local
+            owned = received.reshape(world_size, owned_count, local_rows, columns)
+            owned = owned.transpose(0, 1).reshape(owned_count, global_dim_size, columns)
+            del received
+            ortho = batched_newton_schulz(owned, ns_coefficients, ns_steps, eps)
+            del owned
+            by_rank = ortho.reshape(owned_count, world_size, local_rows, columns)
+            send = by_rank.transpose(0, 1).contiguous().view(count, local_rows, columns)
+            del by_rank, ortho
+            local_ortho_batch = torch.empty_like(send)
+            dist.all_to_all_single(local_ortho_batch, send, group=pg)
+            del send
         else:
-            real_chunks = []
-            for r in range(world_size):
-                real_size = max_local_size if r < remainder else (global_dim_size // world_size)
-                real_chunks.append(gather_list[r].narrow(gather_dim, 0, real_size))
-            stacked_full = torch.cat(real_chunks, dim=gather_dim)
-        del gather_list
+            gather_list = [torch.empty_like(stacked_local) for _ in range(world_size)]
+            dist.all_gather(gather_list, stacked_local.contiguous(), group=pg)
+            del stacked_local
 
-        # Phase 3: Batched Newton-Schulz
-        stacked_ortho = batched_newton_schulz(stacked_full, ns_coefficients, ns_steps, eps)
-        del stacked_full
+            # Reconstruct full global tensor, stripping per-rank padding if needed.
+            remainder = global_dim_size % world_size
+            if remainder == 0:
+                stacked_full = torch.cat(gather_list, dim=gather_dim)
+            else:
+                real_chunks = []
+                for r in range(world_size):
+                    real_size = max_local_size if r < remainder else (global_dim_size // world_size)
+                    real_chunks.append(gather_list[r].narrow(gather_dim, 0, real_size))
+                stacked_full = torch.cat(real_chunks, dim=gather_dim)
+            del gather_list
 
-        # Phase 4: Local scatter + apply update
-        chunk_floor = global_dim_size // world_size
-        shard_start = rank * chunk_floor + min(rank, remainder)
-        local_ortho_batch = stacked_ortho.narrow(
-            gather_dim, shard_start, original_local_size
-        ).contiguous()
-        del stacked_ortho
+            # Phase 3: Batched Newton-Schulz
+            stacked_ortho = batched_newton_schulz(stacked_full, ns_coefficients, ns_steps, eps)
+            del stacked_full
+
+            # Phase 4: Local scatter + apply update
+            chunk_floor = global_dim_size // world_size
+            shard_start = rank * chunk_floor + min(rank, remainder)
+            local_ortho_batch = stacked_ortho.narrow(
+                gather_dim, shard_start, original_local_size
+            ).contiguous()
+            del stacked_ortho
+
+        if bulk:
+            local_params = [p.to_local() for p in params]
+            directions = local_ortho_batch[:len(params)].to(dtype=local_params[0].dtype).unbind()
+            if weight_decay != 0.0:
+                torch._foreach_mul_(local_params, 1 - lr * weight_decay)
+            torch._foreach_add_(local_params, directions, alpha=-adjusted_lr)
+            return
 
         for i, p in enumerate(params):
             if not has_grad[i]:
