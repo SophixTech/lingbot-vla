@@ -1,4 +1,6 @@
+import os
 import einops
+from .deepstack import add_camera_tokens, camera_tokens
 import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
@@ -32,6 +34,7 @@ from .utils import (
     sample_beta,
 )
 from .flex_attention import build_block_mask, flex_attention_forward, flex_attention_with_block_mask
+from .position_ids import structured_prefix_position_ids
 from lingbotvla.models.loader import LingBotVLAWeightLoader
 from lingbotvla.ops.triton_moe_loss import triton_sequence_wise_balance_loss
 from lingbotvla.models.vla.lingbot_vla.qwen2_action_expert import (
@@ -124,6 +127,7 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
     def __init__(self, config: QwenvlWithExpertV2Config, eval=False):
         super().__init__(config=config)
         self.config = config
+        self.dense_camera_tokens = os.environ.get("LINGBOT_DENSE_DEEPSTACK") == "1"
         vlm_config = AutoConfig.from_pretrained(self.config.tokenizer_path)
         if self.config.vocab_size not in (0, 257152):
             vlm_config.text_config.vocab_size = self.config.vocab_size
@@ -301,10 +305,13 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
             and visual_pos_masks is not None
             and layer_idx < len(deepstack_visual_embeds)
         ):
+            features = deepstack_visual_embeds[layer_idx]
+            if self.dense_camera_tokens and features.ndim == 3:
+                return add_camera_tokens(hidden_states, visual_pos_masks, features)
             hidden_states = self.qwenvl.model.language_model._deepstack_process(
                 hidden_states,
                 visual_pos_masks,
-                deepstack_visual_embeds[layer_idx],
+                features,
             )
         return hidden_states
 
@@ -538,7 +545,6 @@ class FlowMatchingV2(FlowMatchingV1):
             img_masks = img_masks.unsqueeze(0)
 
         cfg = self.qwenvl_with_expert.qwenvl.config
-        visual_token_id = cfg.image_token_id
 
         if getattr(self.config, "qwen3vl_use_vision_boundaries", True):
             start_emb = self.qwenvl_with_expert.embed_special_token(
@@ -552,30 +558,15 @@ class FlowMatchingV2(FlowMatchingV1):
             image_pad_masks = einops.repeat(img_masks, "b n -> b n l", l=image_token_len)
             image_visual_masks = torch.zeros_like(image_pad_masks)
             image_visual_masks[:, :, 1 : 1 + num_patch] = einops.repeat(img_masks, "b n -> b n l", l=num_patch)
-            fake_image_ids = torch.full(
-                (bsize, num_images, image_token_len),
-                visual_token_id,
-                dtype=torch.long,
-                device=device,
-            )
-            fake_image_ids[:, :, 0] = cfg.vision_start_token_id
-            fake_image_ids[:, :, -1] = cfg.vision_end_token_id
         else:
             img_chunks = img_emb
             image_token_len = num_patch
             image_pad_masks = einops.repeat(img_masks, "b n -> b n l", l=image_token_len)
             image_visual_masks = image_pad_masks
-            fake_image_ids = torch.full(
-                (bsize, num_images, image_token_len),
-                visual_token_id,
-                dtype=torch.long,
-                device=device,
-            )
 
         img_emb = einops.rearrange(img_chunks, "b n l d -> b (n l) d")
         image_pad_masks = einops.rearrange(image_pad_masks, "b n l -> b (n l)")
         visual_pos_masks = einops.rearrange(image_visual_masks, "b n l -> b (n l)")
-        fake_image_ids = einops.rearrange(fake_image_ids, "b n l -> b (n l)")
 
         lang_emb = self.qwenvl_with_expert.embed_language_tokens(lang_tokens).to(dtype=embed_dtype)
 
@@ -591,12 +582,6 @@ class FlowMatchingV2(FlowMatchingV1):
                 device=device,
                 dtype=lang_masks.dtype
             )
-            fake_align_ids = torch.full(
-                (bsize, self.num_task_tokens),
-                cfg.text_config.eos_token_id,
-                dtype=torch.long,
-                device=device
-            )
 
             current_task = _get_align_tokens(self.depth_align_embs)
             if (
@@ -611,21 +596,12 @@ class FlowMatchingV2(FlowMatchingV1):
             align_embs = current_task.repeat(img_emb.size(0), 1, 1).to(img_emb.device, img_emb.dtype)
             parts = [img_emb]
             masks = [image_pad_masks]
-            input_ids = [fake_image_ids]
             visual_masks = [visual_pos_masks]
 
-            def _append(
-                tokens,
-                token_masks,
-                token_ids,
-                token_visual_masks=None,
-            ):
+            def _append(tokens, token_masks):
                 parts.append(tokens)
                 masks.append(token_masks)
-                input_ids.append(token_ids)
-                if token_visual_masks is None:
-                    token_visual_masks = torch.zeros_like(token_masks)
-                visual_masks.append(token_visual_masks)
+                visual_masks.append(torch.zeros_like(token_masks))
 
             future_align_embs = None
             if self.use_future_depth:
@@ -664,13 +640,9 @@ class FlowMatchingV2(FlowMatchingV1):
                 ),
             ):
                 if segment_name == "language":
-                    _append(
-                        lang_emb,
-                        lang_masks,
-                        lang_tokens.to(device),
-                    )
+                    _append(lang_emb, lang_masks)
                 elif segment_name == "current_depth":
-                    _append(align_embs, align_pad_masks, fake_align_ids)
+                    _append(align_embs, align_pad_masks)
                 elif segment_name == "future_video_cls":
                     future_video_cls_align_emb = self.future_video_cls_align_emb.weight.repeat(
                         img_emb.size(0), 1, 1
@@ -681,31 +653,23 @@ class FlowMatchingV2(FlowMatchingV1):
                         device=device,
                         dtype=lang_masks.dtype,
                     )
-                    fake_cls_align_ids = torch.full(
-                        (bsize, 1),
-                        cfg.text_config.eos_token_id,
-                        dtype=torch.long,
-                        device=device,
-                    )
-                    _append(future_video_cls_align_emb, cls_align_pad_masks, fake_cls_align_ids)
+                    _append(future_video_cls_align_emb, cls_align_pad_masks)
                 elif segment_name == "future_video":
                     future_video_align_embs = _get_align_tokens(self.future_video_align_embs).repeat(
                         img_emb.size(0), 1, 1
                     ).to(img_emb.device, img_emb.dtype)
-                    _append(future_video_align_embs, align_pad_masks, fake_align_ids)
+                    _append(future_video_align_embs, align_pad_masks)
                 elif segment_name == "future_depth":
-                    _append(future_align_embs, align_pad_masks, fake_align_ids)
+                    _append(future_align_embs, align_pad_masks)
                 else:
                     raise ValueError(f"Unsupported prefix query segment: {segment_name}")
 
             embs = torch.cat(parts, dim=1)
             pad_masks = torch.cat(masks, dim=1)
-            prefix_input_ids = torch.cat(input_ids, dim=1)
             full_visual_pos_masks = torch.cat(visual_masks, dim=1)
         else:
             embs = torch.cat([img_emb, lang_emb], dim=1)
             pad_masks = torch.cat([image_pad_masks, lang_masks], dim=1)
-            prefix_input_ids = torch.cat([fake_image_ids, lang_tokens.to(device)], dim=1)
             full_visual_pos_masks = torch.cat([visual_pos_masks, torch.zeros_like(lang_masks)], dim=1)
 
         if getattr(self.config, "vlm_causal", False):
@@ -713,20 +677,17 @@ class FlowMatchingV2(FlowMatchingV1):
         else:
             att_masks = torch.zeros((bsize, embs.shape[1]), device=device, dtype=torch.bool)
 
-        flat_img_masks = einops.rearrange(img_masks, "b n -> (b n)")
-        rope_grid_thw = flat_grid_thw[flat_img_masks]
-        if rope_grid_thw.numel() == 0:
-            rope_grid_thw = flat_grid_thw[:1]
-        prefix_position_ids = self.qwenvl_with_expert.build_prefix_position_ids(
-            prefix_input_ids,
-            pad_masks.long(),
-            image_grid_thw=rope_grid_thw,
-            video_grid_thw=None,
+        prefix_position_ids = structured_prefix_position_ids(
+            pad_masks, img_masks, flat_grid_thw, num_patch,
+            self.qwenvl_with_expert.qwenvl.config.vision_config.spatial_merge_size,
+            getattr(self.config, "qwen3vl_use_vision_boundaries", True),
         )
-        filtered_deepstack = []
-        img_visual_only = einops.repeat(img_masks, "b n -> b n l", l=num_patch)
-        for deepstack in deepstack_embs:
-            filtered_deepstack.append(deepstack[img_visual_only])
+        if self.qwenvl_with_expert.dense_camera_tokens:
+            boundaries = getattr(self.config, "qwen3vl_use_vision_boundaries", True)
+            filtered_deepstack = [camera_tokens(x, boundaries) for x in deepstack_embs]
+        else:
+            img_visual_only = einops.repeat(img_masks, "b n -> b n l", l=num_patch)
+            filtered_deepstack = [x[img_visual_only] for x in deepstack_embs]
 
         result = (
             embs,

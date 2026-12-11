@@ -222,6 +222,13 @@ class Qwen3VLTextDecoderLayer(GradientCheckpointingLayer):
 
 
 class Qwen3VLTextModel(_Qwen3VLTextModel):
+    def _deepstack_process(self, hidden_states, visual_pos_masks, visual_embeds):
+        # Scatter the compact visual sequence without boolean advanced indexing.
+        mask = visual_pos_masks.to(hidden_states.device).unsqueeze(-1).expand_as(hidden_states)
+        visual_embeds = visual_embeds.to(hidden_states.device, hidden_states.dtype)
+        visual = torch.zeros_like(hidden_states).masked_scatter(mask, visual_embeds)
+        return torch.where(mask, hidden_states + visual, hidden_states)
+
     def __init__(self, config: Qwen3VLTextConfig):
         Qwen3VLPreTrainedModel.__init__(self, config)
         self.padding_idx = config.pad_token_id
