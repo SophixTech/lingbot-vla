@@ -1006,6 +1006,9 @@ def main():
             elif hasattr(model, '_ep_param_set'):
                 from lingbotvla.distributed.fsdp2.clip_grad_norm import ep_fsdp2_clip_grad_norm
                 grad_norm = ep_fsdp2_clip_grad_norm(model, max_grad_norm)
+            elif os.environ.get("LINGBOT_LOCAL_SHARD_CLIP") == "1":
+                from lingbotvla.distributed.fsdp2.local_clip import clip_shards
+                grad_norm = clip_shards(model, max_grad_norm)
             else:
                 grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm, foreach=True)
 
