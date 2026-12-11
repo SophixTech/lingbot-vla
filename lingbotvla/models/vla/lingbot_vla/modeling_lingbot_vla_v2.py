@@ -34,6 +34,7 @@ from .utils import (
     sample_beta,
 )
 from .flex_attention import build_block_mask, flex_attention_forward, flex_attention_with_block_mask
+from .flash_dual_attention import prepare_dual_attention, dual_flash_attention
 from .position_ids import structured_prefix_position_ids
 from lingbotvla.models.loader import LingBotVLAWeightLoader
 from lingbotvla.ops.triton_moe_loss import triton_sequence_wise_balance_loss
@@ -337,6 +338,7 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
         ada_cond: List[torch.FloatTensor] = None,
         visual_pos_masks: Optional[torch.Tensor] = None,
         deepstack_visual_embeds: Optional[list[torch.Tensor]] = None,
+        dual_attention_metadata=None,
     ):
         models = [self.qwenvl.model.language_model, self.qwen_expert.model]
         num_layers = self.qwenvl.config.text_config.num_hidden_layers
@@ -377,7 +379,9 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
                 use_cache=use_cache,
                 fill_kv_cache=fill_kv_cache,
             )
-            if self.config.attention_implementation == "flex_cached":
+            if dual_attention_metadata is not None:
+                att_output = dual_flash_attention(query_states, key_states, value_states, dual_attention_metadata)
+            elif self.config.attention_implementation in ("flex_cached", "flex_cached_bf16", "flash_dual_bf16", "flash_dual_dense_bf16"):
                 if layer_idx == 0:
                     _full_len = query_states.shape[1]
                     _full_block_mask = build_block_mask(
@@ -387,7 +391,8 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
                         _full_len,
                     )
                 att_output = flex_attention_with_block_mask(
-                    query_states, key_states, value_states, _full_block_mask, query_states.shape[1]
+                    query_states, key_states, value_states, _full_block_mask, query_states.shape[1],
+                    compute_dtype=(torch.bfloat16 if self.config.attention_implementation in ("flex_cached_bf16", "flash_dual_bf16", "flash_dual_dense_bf16") else torch.float32),
                 )
             else:
                 att_output = self.attention_interface(query_states, key_states, value_states, attention_mask)
@@ -434,8 +439,8 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
         if self.config.attention_implementation == "flex":
             print("=====Using Flex Attn=====")
             return flex_attention_forward
-        if self.config.attention_implementation == "flex_cached":
-            print("=====Using Flex Cached (prebuilt BlockMask) Attn=====")
+        if self.config.attention_implementation in ("flex_cached", "flex_cached_bf16", "flash_dual_bf16", "flash_dual_dense_bf16"):
+            print(f"Using {self.config.attention_implementation} attention")
             return flex_attention_forward
         if self.config.attention_implementation == "eager":
             print("=====Using Eager Attn=====")
@@ -752,6 +757,7 @@ class FlowMatchingV2(FlowMatchingV1):
         future_video_targets=None,
         future_video_cls_targets=None,
         future_video_current_patch=None,
+        all_prefix_tokens_valid=None,
     ) -> Tensor:
         dtype = state.dtype
         device = state.device
@@ -783,23 +789,35 @@ class FlowMatchingV2(FlowMatchingV1):
         )
 
         pad_masks = torch.cat([prefix_pad_masks, suffix_pad_masks], dim=1)
-        att_masks = torch.cat([prefix_att_masks, suffix_att_masks], dim=1)
-        att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
         prefix_len = prefix_pad_masks.shape[1]
-        if self.block_future_depth_to_action:
-            att_2d_masks = block_suffix_to_fv_(
-                att_2d_masks,
-                suffix_row_start=prefix_len,
-                prefix_len=prefix_len,
-                num_task_tokens=self.num_task_tokens,
-            )
-
-        att_2d_masks = self._block_suffix_to_future_video_if_enabled_(
-            att_2d_masks,
-            suffix_row_start=prefix_len,
-            prefix_len=prefix_len,
-        )
         position_ids = self._build_full_position_ids(prefix_position_ids, prefix_pad_masks, suffix_pad_masks)
+
+        # Only the standard full-sequence training mask has this decomposition.
+        # Other configurations and inference use the bf16 FlexAttention path.
+        dual_metadata = None
+        att_2d_masks = None
+        if (self.config.attention_implementation in ("flash_dual_bf16", "flash_dual_dense_bf16")
+                and self.training and getattr(self.config, "vlm_causal", False)
+                and not self.config.use_cache
+                and not self.block_future_depth_to_action
+                and not getattr(self, "block_suffix_to_future_video", False)
+                and suffix_embs.shape[1] > 1):
+            dual_metadata = prepare_dual_attention(
+                pad_masks, prefix_len + 1,
+                use_dense=self.config.attention_implementation == "flash_dual_dense_bf16",
+                all_valid=all_prefix_tokens_valid,
+            )
+        else:
+            att_masks = torch.cat([prefix_att_masks, suffix_att_masks], dim=1)
+            att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
+            if self.block_future_depth_to_action:
+                att_2d_masks = block_suffix_to_fv_(
+                    att_2d_masks, suffix_row_start=prefix_len, prefix_len=prefix_len,
+                    num_task_tokens=self.num_task_tokens,
+                )
+            att_2d_masks = self._block_suffix_to_future_video_if_enabled_(
+                att_2d_masks, suffix_row_start=prefix_len, prefix_len=prefix_len,
+            )
 
         (outputs_embeds, suffix_out), _, router_logits_list = self.qwenvl_with_expert.forward(
             attention_mask=att_2d_masks,
@@ -812,6 +830,7 @@ class FlowMatchingV2(FlowMatchingV1):
             ada_cond=time_embs if getattr(self.config, "adanorm_time", False) else None,
             visual_pos_masks=visual_pos_masks,
             deepstack_visual_embeds=deepstack_visual_embeds,
+            dual_attention_metadata=dual_metadata,
         )
         align_metrics = {}
         if self.config.align_params != {}:
@@ -1223,6 +1242,7 @@ class LingbotVlaV2Policy(PreTrainedModel):
         future_video_cls_targets=None,
         future_video_current_patch=None,
         action_loss_mask=None,
+        all_prefix_tokens_valid=None,
         **kwargs
     ) -> tuple[Tensor, dict[str, Tensor]]:
         loss_dict = {}
@@ -1257,6 +1277,7 @@ class LingbotVlaV2Policy(PreTrainedModel):
             future_video_targets=future_video_targets,
             future_video_cls_targets=future_video_cls_targets,
             future_video_current_patch=future_video_current_patch,
+            all_prefix_tokens_valid=all_prefix_tokens_valid,
         )
 
         # Structural validity, episode padding and supervision selection are independent.

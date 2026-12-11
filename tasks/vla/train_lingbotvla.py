@@ -2,6 +2,7 @@ import json
 import os
 import re
 import time
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from functools import partial
 from io import BytesIO
@@ -174,7 +175,7 @@ class MyTrainingArguments(TrainingArguments):
     )
     attention_implementation: str = field(
         default="flex",
-        metadata={"help": "Attention implementation: flex, flex_cached, or eager."},
+        metadata={"help": "Attention implementation: flex, flex_cached, flex_cached_bf16 (V2), or eager."},
     )
     my_tokenizer_max_length: int = field(
         default=72,
@@ -439,7 +440,15 @@ def main():
 
     data_collate_fn = []
     if args.data.datasets_type == 'vla':
-        data_collate_fn.append(VLADataCollatorWithPacking())
+        # Explicit opt-in: V2 masks prefix padding, and determines query spans
+        # from the actual prefix length. Other models retain their old layout.
+        trim_language_padding = (
+            os.environ.get("LINGBOT_TRIM_LANGUAGE_PADDING") == "1"
+            and type(model).__name__ == "LingbotVlaV2Policy"
+        )
+        if trim_language_padding:
+            logger.info_rank0("Trim all-padding language tail columns in the VLA collator")
+        data_collate_fn.append(VLADataCollatorWithPacking(trim_language_padding=trim_language_padding))
     else:
         if args.train.rmpad_with_pos_ids:
             data_collate_fn.append(OmniDataCollatorWithPacking()) # TODO 8.21
@@ -499,6 +508,17 @@ def main():
         vlm_fsdp=args.train.vlm_fsdp,
         use_future_image=args.data.use_future_image,
     )
+    # Retain the actual FSDP2 root before torch.compile wraps it. Its recursive
+    # switch controls the child FSDP groups as well as the root group.
+    accumulation_fsdp_model = None
+    if os.environ.get("LINGBOT_FSDP_ACCUMULATE_NO_SYNC") == "1":
+        from torch.distributed._composable.fsdp import FSDPModule
+        state = get_parallel_state()
+        if (args.train.data_parallel_mode != "fsdp2" or not state.fsdp_enabled
+                or state.ep_enabled or not isinstance(model, FSDPModule)):
+            raise ValueError("FSDP accumulation without sync requires an FSDP2 data-parallel model without EP")
+        accumulation_fsdp_model = model
+        logger.info_rank0("FSDP2 gradient synchronization deferred until final microbatch")
     logger.info_rank0(model)
     if args.train.use_compile:
         model = torch.compile(model)
@@ -714,6 +734,9 @@ def main():
         "episode padding excluded from action loss; full normalization and state inputs retained."
     )
     step_diag = StepDiagnostics(args.train.output_dir, args.train.global_rank)
+    endpoint_probe_dir = os.environ.get("VLA_ENDPOINT_PROBE_DIR")
+    endpoint_probe_pending = bool(endpoint_probe_dir)
+    fixed_probe_pending = os.environ.get("VLA_FIXED_PROBE") == "1"
     reached_max_steps = False
     max_steps_driven = (
         args.train.max_steps is not None
@@ -769,13 +792,28 @@ def main():
             start_time = time.time()
             if step_diag.file is not None:
                 step_diag.mark("pre_step_sync_and_setup")
-            for micro_batch in micro_batches:
+            for micro_index, micro_batch in enumerate(micro_batches):
+                probe_record = None
+                if fixed_probe_pending:
+                    from lingbotvla.utils.fixed_probe import fingerprint
+                    probe_record = {"step": global_step, "rank": args.train.global_rank,
+                                    "micro_index": 0, "input": fingerprint(micro_batch),
+                                    "scope": "first actual warmup microbatch; not a fixed endpoint evaluation"}
+                    fixed_probe_pending = False
                 future_video_targets = None
                 future_video_current_preds = None
                 future_video_cls_targets = None
                 future_video_current_dino = None
                 dataset_names = micro_batch.pop('rep_id', None)
                 environ_meter.add(micro_batch)
+                all_prefix_tokens_valid = None
+                if args.train.attention_implementation == "flash_dual_dense_bf16":
+                    # Only camera and language tokens can be masked in this V2
+                    # prefix. Reading their CPU masks avoids synchronizing CUDA.
+                    cameras = micro_batch["img_masks"]
+                    language = micro_batch["lang_masks"]
+                    if cameras.device.type == "cpu" and language.device.type == "cpu":
+                        all_prefix_tokens_valid = bool(cameras.all() and language.all())
                 micro_batch = {
                     k: v.cuda(non_blocking=True) if isinstance(v, torch.Tensor) else v for k, v in micro_batch.items()
                 }
@@ -815,6 +853,23 @@ def main():
 
                 if step_diag.file is not None:
                     step_diag.mark("teacher_forward_host")
+                if probe_record is not None:
+                    probe_record["model_input"] = fingerprint(micro_batch)
+                    probe_record["video_targets"] = fingerprint(future_video_targets)
+                    probe_record["cpu_rng_before_forward"] = fingerprint(torch.get_rng_state())
+                    probe_record["cuda_rng_before_forward"] = fingerprint(torch.cuda.get_rng_state())
+                if endpoint_probe_pending:
+                    from lingbotvla.utils.endpoint_probe import capture
+                    capture(endpoint_probe_dir, args.train.global_rank, {
+                        **micro_batch, "depth_targets": depth_targets,
+                        "future_depth_targets": future_depth_targets,
+                        "future_video_targets": future_video_targets,
+                        "future_video_cls_targets": future_video_cls_targets,
+                        "future_video_current_patch": future_video_current_dino,
+                    })
+                    endpoint_probe_pending = False
+                if all_prefix_tokens_valid is not None:
+                    micro_batch["all_prefix_tokens_valid"] = all_prefix_tokens_valid
                 with model_fwd_context:
                     model_outputs = model(
                         **micro_batch,
@@ -844,6 +899,20 @@ def main():
                     else:
                         raise ValueError(f"Unexpected model output length: {len(model_outputs)}")
 
+                    if probe_record is not None:
+                        from lingbotvla.utils.fixed_probe import describe, write
+                        probe_record["outputs"] = {
+                            "total_loss": describe(loss), "action_loss": describe(vla_loss),
+                            "video_loss": describe(future_video_loss),
+                            "per_sample_action_loss": describe(loss_log.get("batch_mean_losses")),
+                            "video_prediction": describe(future_video_preds),
+                        }
+                        probe_record["limitations"] = (
+                            "Action predictions and sampled noise/time are internal to compiled model; "
+                            "RNG hash identifies pre-forward state but does not prove identical draws. "
+                            "Video loss is the supervised configured objective."
+                        )
+                        write(args.train.output_dir, args.train.global_rank, probe_record)
                     loss = loss / len(micro_batches)
                     vla_loss = vla_loss / len(micro_batches)
                     depth_loss = depth_loss / len(micro_batches)
@@ -855,7 +924,13 @@ def main():
 
                 if step_diag.file is not None:
                     step_diag.mark("model_forward_host")
-                with model_bwd_context:
+                sync_context = nullcontext()
+                if accumulation_fsdp_model is not None:
+                    from lingbotvla.distributed.fsdp2.accumulation import gradient_sync_for_microbatch
+                    sync_context = gradient_sync_for_microbatch(
+                        accumulation_fsdp_model, micro_index == len(micro_batches) - 1
+                    )
+                with model_bwd_context, sync_context:
                     loss.backward()
 
                 if step_diag.file is not None:
@@ -1246,6 +1321,9 @@ def main():
     # release memory
     del optimizer, lr_scheduler
     helper.empty_cache()
+    if endpoint_probe_dir:
+        from lingbotvla.utils.endpoint_probe import evaluate
+        evaluate(endpoint_probe_dir, args.train.global_rank, args.train.output_dir, model, global_step)
     # Ensure the last checkpoint has an HF conversion scheduled, then wait for async work.
     if save_checkpoint_path is not None:
         save_hf_checkpoint_best_effort(
