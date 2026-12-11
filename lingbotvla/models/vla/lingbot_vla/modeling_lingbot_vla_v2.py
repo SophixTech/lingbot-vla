@@ -128,7 +128,7 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
     def __init__(self, config: QwenvlWithExpertV2Config, eval=False):
         super().__init__(config=config)
         self.config = config
-        self.dense_camera_tokens = os.environ.get("LINGBOT_DENSE_DEEPSTACK") == "1"
+        self.dense_camera_tokens = getattr(config, "dense_deepstack", False)
         vlm_config = AutoConfig.from_pretrained(self.config.tokenizer_path)
         if self.config.vocab_size not in (0, 257152):
             vlm_config.text_config.vocab_size = self.config.vocab_size
@@ -151,7 +151,8 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
             )
 
         self._install_moe_blocks()
-        self.cache_camera_grid = os.environ.get("LINGBOT_VISION_GRID_CACHE") == "1"
+        self.cache_camera_grid = getattr(config, "vision_grid_cache", False)
+        self.qwenvl.visual.use_eager_interpolation = getattr(config, "vision_eager_interpolation", False)
         self.share_camera_positions = os.environ.get("LINGBOT_VISION_UNIQUE_GRID") == "1"
         self.pos_embeds = None
         self.position_embeddings = None
@@ -519,6 +520,9 @@ class FlowMatchingV2(FlowMatchingV1):
             "adanorm_time",
             "final_norm_adanorm",
             "precompute_grid_thw",
+            "vision_grid_cache",
+            "vision_eager_interpolation",
+            "dense_deepstack",
             "vit_attn_implementation",
             "use_moe",
             "bias_update_speed",

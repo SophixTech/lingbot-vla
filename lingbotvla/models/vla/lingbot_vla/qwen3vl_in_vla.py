@@ -1,4 +1,3 @@
-import os
 import torch
 from torch import nn
 import torch.nn.functional as F
@@ -305,7 +304,7 @@ def forward_without_grid_thw(
     plan = kwargs.pop("interpolation_plan", None)
     if plan is not None:
         from .vision_grid import interpolate_current_weights, interpolate_eager
-        interpolation = (interpolate_eager if os.environ.get("LINGBOT_VISION_EAGER_INTERPOLATION") == "1"
+        interpolation = (interpolate_eager if getattr(self, "use_eager_interpolation", False)
                          else interpolate_current_weights)
         pos_embeds = interpolation(self.pos_embed, plan)
     else:

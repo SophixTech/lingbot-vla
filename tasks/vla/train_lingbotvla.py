@@ -270,6 +270,9 @@ class MyTrainingArguments(TrainingArguments):
         default=False,
         metadata={"help": "Whether to use fp32 action and state."},
     )
+    vision_grid_cache: bool = False
+    vision_eager_interpolation: bool = False
+    dense_deepstack: bool = False
     precompute_grid_thw: bool = field(
         default=False,
         metadata={"help": "Whether to precompute and cache grid_thw-derived tensors (rotary_pos_emb, window_index, etc.) for fixed-resolution training."},

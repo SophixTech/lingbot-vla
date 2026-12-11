@@ -179,7 +179,7 @@ class LingbotVLAConfig(PretrainedConfig):
         self.vit_attn_implementation = vit_attn_implementation
 
 class LingbotVLAV2Config(LingbotVLAConfig):
-    def __init__(self, **kwargs):
+    def __init__(self, vision_grid_cache=False, vision_eager_interpolation=False, dense_deepstack=False, **kwargs):
         kwargs.setdefault("attention_implementation", "flex_cached")
         kwargs.setdefault("vit_attn_implementation", "flash_attention_2")
         kwargs.setdefault("action_num_attention_heads", 32)
@@ -191,6 +191,9 @@ class LingbotVLAV2Config(LingbotVLAConfig):
         kwargs.setdefault("qwen3vl_use_vision_boundaries", True)
         kwargs.setdefault("use_qwen3_fixed_grid_cache", True)
         super().__init__(**kwargs)
+        self.vision_grid_cache = vision_grid_cache
+        self.vision_eager_interpolation = vision_eager_interpolation
+        self.dense_deepstack = dense_deepstack
         self.architectures = ["LingbotVlaV2Policy"]
         self.vlm_family = "qwen3_vl"
 
