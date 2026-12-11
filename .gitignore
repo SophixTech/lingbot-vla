@@ -1,0 +1,27 @@
+/report/
+/.venv/
+/*.egg-info/
+__pycache__/
+*.py[cod]
+/crop_1016.py
+
+# Local runs and development environments
+/tmp/
+/.sii/
+/log.txt
+*.log
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+.env
+.env.*
+!.env.example
+
+# Generated training artifacts
+/checkpoints/
+/outputs/
+/wandb/
+/runs/
+*.safetensors
+*.ckpt
