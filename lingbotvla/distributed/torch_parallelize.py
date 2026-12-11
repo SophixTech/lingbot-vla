@@ -13,6 +13,7 @@
 # limitations under the License.
 
 
+import os
 import types
 from functools import partial
 from typing import Any, Dict, List, Optional
@@ -42,7 +43,7 @@ from .utils import get_module_from_path, set_module_from_path
 
 
 if is_torch_version_greater_than("2.4"):
-    from torch.distributed._composable.fsdp import MixedPrecisionPolicy, fully_shard
+    from torch.distributed._composable.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
     from torch.distributed.tensor.parallel import parallelize_module
 
 
@@ -149,6 +150,19 @@ def build_parallelize_model(
     if parallel_state.fsdp_enabled:
         logger.info_rank0(f"Apply data parallel to the model: {parallel_state.dp_mode}.")
         if parallel_state.dp_mode == "fsdp2":
+            split_v2_mlp = os.environ.get("LINGBOT_FSDP_SPLIT_V2_MLP") == "1"
+            if split_v2_mlp and (
+                type(model).__name__ != "LingbotVlaV2Policy"
+                or parallel_state.ep_enabled
+                or split_fused_experts_from_decoder_fsdp
+                or not basic_modules
+                or not vlm_fsdp
+            ):
+                raise ValueError(
+                    "LINGBOT_FSDP_SPLIT_V2_MLP requires V2, decoder and VLM FSDP, "
+                    "no expert parallelism, and no separate fused-expert FSDP groups"
+                )
+
             def merge_ignored_params(fsdp_options: Dict[str, Any], params: set) -> None:
                 if not params:
                     return
@@ -205,11 +219,14 @@ def build_parallelize_model(
                 "reshard_after_forward": enable_full_shard,
                 **kwargs.pop("fsdp_kwargs", {}),
             }
+            reduce_dtype = (torch.bfloat16 if os.environ.get("LINGBOT_FSDP_BF16_REDUCE") == "1"
+                            else torch.float32)
+            logger.info_rank0(f"FSDP2 mixed-precision gradient reduction dtype: {reduce_dtype}")
             if enable_mixed_precision and not enable_fp32:
                 logger.info_rank0("Enable mixed precision training.")
                 mp_policy = MixedPrecisionPolicy(
                     param_dtype=torch.bfloat16,
-                    reduce_dtype=torch.float32,
+                    reduce_dtype=reduce_dtype,
                     output_dtype=torch.bfloat16,
                 )
                 fsdp_kwargs["mp_policy"] = mp_policy
@@ -241,7 +258,7 @@ def build_parallelize_model(
 
             mp_fsdp_kwargs["mp_policy"] = MixedPrecisionPolicy(
                     param_dtype=torch.bfloat16,
-                    reduce_dtype=torch.float32,
+                    reduce_dtype=reduce_dtype,
                     output_dtype=torch.bfloat16,
                 )
             ignore_modules_in_mixed_precision = tuple()
@@ -259,8 +276,36 @@ def build_parallelize_model(
                 if "mp_policy" in fsdp_kwargs:
                     ep_fsdp_kwargs["mp_policy"] = fsdp_kwargs["mp_policy"]
 
+            def shard_v2_mlp(layer: "nn.Module", options: Dict[str, Any]) -> None:
+                mlp = layer.mlp
+                if any(isinstance(child, FSDPModule) for child in mlp.modules()):
+                    raise RuntimeError("Cannot split V2 MLP with existing nested FSDP groups")
+                fully_shard(mlp, **module_local_fsdp_kwargs(mlp, options))
+
+            hold_split_forward = os.environ.get("LINGBOT_FSDP_HOLD_SPLIT_FORWARD") == "1"
+
+            def shard_split_decoder(module: "nn.Module", options: Dict[str, Any]) -> None:
+                # Only mark decoder units whose original FSDP setting is exactly
+                # full resharding; integer subgroup resharding is not equivalent.
+                split_decoder = module.__class__.__name__ in {
+                    "Qwen2DecoderLayer", "Qwen2_5_VLDecoderLayer", "Qwen3VLTextDecoderLayer",
+                }
+                fully_shard(module, **options)
+                if (split_decoder and os.environ.get("LINGBOT_FSDP_JOINT_DUAL") == "1"
+                        and getattr(options.get("mp_policy"), "output_dtype", None) == torch.bfloat16):
+                    module._lingbot_joint_dual = True
+                if (hold_split_forward and split_decoder and options.get("reshard_after_forward") is True
+                        and callable(getattr(module, "set_reshard_after_forward", None))):
+                    module._lingbot_split_forward_reshard = True
+
+            group_joint = os.environ.get("LINGBOT_FSDP_GROUP_JOINT") == "1"
+
             def apply_fsdp_to_decoder_blocks(module: "nn.Module") -> None:
+                if group_joint and module.__class__.__name__ in {"Qwen2DecoderLayer", "Qwen3VLTextDecoderLayer"}:
+                    return
                 if module.__class__.__name__ in basic_modules or module.__class__ in ignore_modules_in_mixed_precision:
+                    if split_v2_mlp and module.__class__.__name__ == "Qwen2DecoderLayer":
+                        shard_v2_mlp(module, fsdp_kwargs)
                     if split_fused_experts_from_decoder_fsdp:
                         for submodule in module.modules():
                             if submodule in fused_expert_modules_to_shard_set:
@@ -283,9 +328,9 @@ def build_parallelize_model(
                     logger.debug(f"Apply FSDP2 to {module.__class__.__name__}.")
                     module_fsdp_kwargs = module_local_fsdp_kwargs(module, fsdp_kwargs)
                     if module.__class__ in ignore_modules_in_mixed_precision:
-                        fully_shard(module, **{k: v for k, v in module_fsdp_kwargs.items() if k != "mp_policy"})
+                        shard_split_decoder(module, {k: v for k, v in module_fsdp_kwargs.items() if k != "mp_policy"})
                     else:
-                        fully_shard(module, **module_fsdp_kwargs)
+                        shard_split_decoder(module, module_fsdp_kwargs)
 
             if basic_modules:
                 model.apply(apply_fsdp_to_decoder_blocks)
@@ -332,11 +377,33 @@ def build_parallelize_model(
                 logger.info_rank0(f"Applying FSDP to {len(layers)} transformer layers in qwenvl and Gemma decoder.")
                 for i, layer in enumerate(layers):
                     logger.debug(f"Sharding layer {i} ({layer.__class__.__name__})")
-                    fully_shard(layer, **module_local_fsdp_kwargs(layer, fsdp_kwargs))
+                    shard_split_decoder(layer, module_local_fsdp_kwargs(layer, fsdp_kwargs))
                 for i, layer in enumerate(expert_layers):
                     logger.debug(f"Sharding layer {i} ({layer.__class__.__name__})")
-                    fully_shard(layer, **module_local_fsdp_kwargs(layer, fsdp_kwargs))
+                    shard_split_decoder(layer, module_local_fsdp_kwargs(layer, fsdp_kwargs))
             
+            bucket_pairs = int(os.environ.get("LINGBOT_FSDP_DECODER_BUCKET_PAIRS", "1"))
+            if bucket_pairs < 1 or (bucket_pairs > 1 and not group_joint):
+                raise ValueError("Decoder buckets require positive size and joint FSDP groups")
+            if group_joint:
+                if (os.environ.get("LINGBOT_FSDP_JOINT_DUAL") != "1" or type(model).__name__ != "LingbotVlaV2Policy"
+                        or not basic_modules or not vlm_fsdp or parallel_state.ep_enabled
+                        or split_v2_mlp or split_fused_experts_from_decoder_fsdp or fsdp_kwargs.get("ignored_params")
+                        or ignore_modules_in_mixed_precision
+                        or getattr(fsdp_kwargs.get("mp_policy"), "param_dtype", None) != torch.bfloat16):
+                    raise ValueError("Joint FSDP groups require BF16 mixed-precision V2 text and action decoders")
+                decoder = model.model.qwenvl_with_expert
+                pairs = list(zip(decoder.qwenvl.model.language_model.layers, decoder.qwen_expert.model.layers, strict=True))
+                for start in range(0, len(pairs), bucket_pairs):
+                    # FSDP enters at the first text forward and exits after the
+                    # final nested action and text forwards have both returned.
+                    bucket = [layer for pair in pairs[start:start + bucket_pairs] for layer in pair]
+                    fully_shard(bucket, **fsdp_kwargs)
+                    for layer in bucket:
+                        layer._lingbot_joint_dual = True
+                        layer._lingbot_joint_group = True
+                logger.info_rank0(f"Grouped {len(pairs)} joint decoder pairs into FSDP2 buckets of {bucket_pairs}")
+
             if vlm_fsdp:
                 llm_layers, llm_path = _resolve(model.model.qwenvl_with_expert.qwenvl, [
                     ("model", "language_model", "layers"),    # Qwen3-VL: language_model on model
@@ -359,11 +426,44 @@ def build_parallelize_model(
                 }
                 logger.info_rank0(f"FSDP2 sharding LLM layers via {llm_path}, n_layers={len(llm_layers)}")
                 for layer in llm_layers:
+                    if group_joint and getattr(layer, "_lingbot_joint_group", False):
+                        continue
                     if layer.__class__.__name__ in FSDP_LAYER_CLASS_NAMES:
                         logger.info_rank0(f"Apply FSDP2 to {layer.__class__.__name__}.")
-                        fully_shard(layer, **mp_fsdp_kwargs)
+                        if split_v2_mlp and layer.__class__.__name__ == "Qwen3VLTextDecoderLayer":
+                            shard_v2_mlp(layer, mp_fsdp_kwargs)
+                        shard_split_decoder(layer, mp_fsdp_kwargs)
 
-            fully_shard(model, **mp_fsdp_kwargs)
+            root_options = dict(mp_fsdp_kwargs)
+            keep_layers = int(os.environ.get("LINGBOT_FSDP_KEEP_LAST_LAYERS", "0"))
+            dual_prefetch = os.environ.get("LINGBOT_FSDP_PREFETCH_DUAL") == "1"
+            if keep_layers or dual_prefetch:
+                decoder = model.model.qwenvl_with_expert
+                pairs = list(zip(decoder.qwenvl.model.language_model.layers,
+                                 decoder.qwen_expert.model.layers, strict=True))
+                if not 0 <= keep_layers <= len(pairs):
+                    raise ValueError("Invalid number of resident decoder pairs")
+                if not all(isinstance(layer, FSDPModule) for pair in pairs for layer in pair):
+                    raise ValueError("Explicit decoder scheduling requires FSDP on both branches")
+                first_kept = len(pairs) - keep_layers
+                if keep_layers and first_kept % bucket_pairs:
+                    raise ValueError("Resident suffix must start at a decoder FSDP bucket boundary")
+                for i, (text_layer, action_layer) in enumerate(pairs):
+                    if i >= first_kept:
+                        for layer in (text_layer, action_layer):
+                            layer.set_reshard_after_forward(False, recurse=False)
+                            layer._lingbot_split_forward_reshard = False
+                    if dual_prefetch and group_joint and i % bucket_pairs == 0 and i + bucket_pairs < len(pairs):
+                        text_layer.set_modules_to_forward_prefetch([pairs[i + bucket_pairs][0]])
+                    elif dual_prefetch and not group_joint:
+                        text_layer.set_modules_to_forward_prefetch([action_layer])
+                        if i + 1 < len(pairs):
+                            action_layer.set_modules_to_forward_prefetch(list(pairs[i + 1]))
+                logger.info_rank0(f"FSDP2 resident decoder pairs={keep_layers}, prefetch={dual_prefetch}")
+
+            if os.environ.get("LINGBOT_FSDP_KEEP_ROOT") == "1":
+                root_options["reshard_after_forward"] = False
+            fully_shard(model, **root_options)
 
             if kwargs.get("init_device") == "meta":
                 if weights_path is None:

@@ -175,6 +175,12 @@ class Qwen3VLTextDecoderLayer(GradientCheckpointingLayer):
         output_atten: bool = False,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> Tuple[torch.FloatTensor, Optional[Tuple[torch.FloatTensor, torch.FloatTensor]]]:
+        if kwargs.pop("fsdp_passthrough", False):
+            return hidden_states
+        paired_action_layer = kwargs.pop("paired_action_layer", None)
+        if paired_action_layer is not None:
+            # Both original decoder modules remain the FSDP/DCP owners.
+            return paired_action_layer(hidden_states, text_layer=self, **kwargs)
         param_dtype = self.self_attn.q_proj.weight.dtype
         hidden_states = hidden_states.to(param_dtype)
         if att_output is not None:

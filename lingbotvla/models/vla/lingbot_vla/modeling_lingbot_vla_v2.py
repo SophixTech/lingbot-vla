@@ -350,79 +350,126 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
             f"(got action={action_num_layers}, vlm={num_layers})."
         )
 
+        # The marked FSDP units have full resharding configured at wrapping.
+        # Restrict the temporary hold to gradient-enabled training forwards.
+        hold_split_fsdp = self.training and torch.is_grad_enabled()
         for layer_idx in range(num_layers):
-            query_states = []
-            key_states = []
-            value_states = []
-            for i, hidden_states in enumerate(inputs_embeds):
-                if hidden_states is None:
-                    continue
-                if i == 1:
-                    q, k, v = models[i].layers[layer_idx](
-                        hidden_states, compute_kqv=True, ada_cond=ada_cond
-                    )
-                else:
-                    q, k, v = models[i].layers[layer_idx](hidden_states, compute_kqv=True)
-                query_states.append(q.float())
-                key_states.append(k.float())
-                value_states.append(v.float())
-
-            query_states = torch.cat(query_states, dim=1)
-            key_states = torch.cat(key_states, dim=1)
-            value_states = torch.cat(value_states, dim=1)
-            query_states, key_states = self.apply_mrope(query_states, key_states, position_ids)
-            key_states, value_states, past_key_values = self.handle_kv_cache(
-                key_states,
-                value_states,
-                layer_idx,
-                past_key_values=past_key_values,
-                use_cache=use_cache,
-                fill_kv_cache=fill_kv_cache,
-            )
-            if dual_attention_metadata is not None:
-                att_output = dual_flash_attention(query_states, key_states, value_states, dual_attention_metadata)
-            elif self.config.attention_implementation in ("flex_cached", "flex_cached_bf16", "flash_dual_bf16", "flash_dual_dense_bf16"):
-                if layer_idx == 0:
-                    _full_len = query_states.shape[1]
-                    _full_block_mask = build_block_mask(
-                        attention_mask,
-                        self.qwenvl.config.text_config.num_attention_heads,
-                        _full_len,
-                        _full_len,
-                    )
-                att_output = flex_attention_with_block_mask(
-                    query_states, key_states, value_states, _full_block_mask, query_states.shape[1],
-                    compute_dtype=(torch.bfloat16 if self.config.attention_implementation in ("flex_cached_bf16", "flash_dual_bf16", "flash_dual_dense_bf16") else torch.float32),
+            text_layer, action_layer = models[0].layers[layer_idx], models[1].layers[layer_idx]
+            if (getattr(text_layer, "_lingbot_joint_dual", False)
+                    and getattr(action_layer, "_lingbot_joint_dual", False)
+                    and dual_attention_metadata is not None and not use_cache and past_key_values is None
+                    and all(h is not None for h in inputs_embeds)):
+                text_out, action_out, logits = text_layer(
+                    tuple(inputs_embeds), paired_action_layer=action_layer,
+                    rotary_embedding=self.qwenvl.model.language_model.rotary_emb, dual_metadata=dual_attention_metadata,
+                    position_ids=position_ids, ada_cond=ada_cond,
                 )
-            else:
-                att_output = self.attention_interface(query_states, key_states, value_states, attention_mask)
+                inputs_embeds = [
+                    self._apply_deepstack(text_out, layer_idx, visual_pos_masks, deepstack_visual_embeds),
+                    action_out,
+                ]
+                if logits is not None:
+                    router_logits_list.append(logits)
+                continue
+            # Single-branch inference still enters both members. Return the
+            # active result through the unused member so FSDP sees the real output.
+            unused_layer = None
+            if getattr(text_layer, "_lingbot_joint_group", False) and any(h is None for h in inputs_embeds):
+                unused_layer = text_layer if inputs_embeds[0] is None else action_layer
+            held_layers = []
+            try:
+                query_states = []
+                key_states = []
+                value_states = []
+                for i, hidden_states in enumerate(inputs_embeds):
+                    if hidden_states is None:
+                        continue
+                    layer = models[i].layers[layer_idx]
+                    if hold_split_fsdp and getattr(layer, "_lingbot_split_forward_reshard", False):
+                        layer.set_reshard_after_forward(False, recurse=False)
+                        held_layers.append(layer)
+                    if i == 1:
+                        q, k, v = models[i].layers[layer_idx](
+                            hidden_states, compute_kqv=True, ada_cond=ada_cond
+                        )
+                    else:
+                        q, k, v = models[i].layers[layer_idx](hidden_states, compute_kqv=True)
+                    if unused_layer is not None:
+                        q, k, v = unused_layer((q, k, v), fsdp_passthrough=True)
+                    query_states.append(q.float())
+                    key_states.append(k.float())
+                    value_states.append(v.float())
 
-            outputs_embeds = []
-            start = 0
-            for i, hidden_states in enumerate(inputs_embeds):
-                if hidden_states is None:
-                    outputs_embeds.append(None)
-                    continue
-                end = start + hidden_states.shape[1]
-                if i == 1:
-                    out_emb, router_logits = models[i].layers[layer_idx](
-                        hidden_states,
-                        att_output,
-                        start,
-                        end,
-                        output_atten=True,
-                        ada_cond=ada_cond,
+                query_states = torch.cat(query_states, dim=1)
+                key_states = torch.cat(key_states, dim=1)
+                value_states = torch.cat(value_states, dim=1)
+                query_states, key_states = self.apply_mrope(query_states, key_states, position_ids)
+                key_states, value_states, past_key_values = self.handle_kv_cache(
+                    key_states,
+                    value_states,
+                    layer_idx,
+                    past_key_values=past_key_values,
+                    use_cache=use_cache,
+                    fill_kv_cache=fill_kv_cache,
+                )
+                if dual_attention_metadata is not None:
+                    att_output = dual_flash_attention(query_states, key_states, value_states, dual_attention_metadata)
+                elif self.config.attention_implementation in ("flex_cached", "flex_cached_bf16", "flash_dual_bf16", "flash_dual_dense_bf16"):
+                    if layer_idx == 0:
+                        _full_len = query_states.shape[1]
+                        _full_block_mask = build_block_mask(
+                            attention_mask,
+                            self.qwenvl.config.text_config.num_attention_heads,
+                            _full_len,
+                            _full_len,
+                        )
+                    att_output = flex_attention_with_block_mask(
+                        query_states, key_states, value_states, _full_block_mask, query_states.shape[1],
+                        compute_dtype=(torch.bfloat16 if self.config.attention_implementation in ("flex_cached_bf16", "flash_dual_bf16", "flash_dual_dense_bf16") else torch.float32),
                     )
-                    if router_logits is not None:
-                        router_logits_list.append(router_logits)
                 else:
-                    out_emb = models[i].layers[layer_idx](
-                        hidden_states, att_output, start, end, output_atten=True
-                    )
-                    out_emb = self._apply_deepstack(out_emb, layer_idx, visual_pos_masks, deepstack_visual_embeds)
-                outputs_embeds.append(out_emb)
-                start = end
-            inputs_embeds = outputs_embeds
+                    att_output = self.attention_interface(query_states, key_states, value_states, attention_mask)
+
+                outputs_embeds = []
+                start = 0
+                for i, hidden_states in enumerate(inputs_embeds):
+                    if hidden_states is None:
+                        outputs_embeds.append(None)
+                        continue
+                    end = start + hidden_states.shape[1]
+                    layer = models[i].layers[layer_idx]
+                    if layer in held_layers:
+                        layer.set_reshard_after_forward(True, recurse=False)
+                    if i == 1:
+                        out_emb, router_logits = models[i].layers[layer_idx](
+                            hidden_states,
+                            att_output,
+                            start,
+                            end,
+                            output_atten=True,
+                            ada_cond=ada_cond,
+                        )
+                        if unused_layer is not None:
+                            out_emb, router_logits = unused_layer((out_emb, router_logits), fsdp_passthrough=True)
+                        if router_logits is not None:
+                            router_logits_list.append(router_logits)
+                    else:
+                        out_emb = models[i].layers[layer_idx](
+                            hidden_states, att_output, start, end, output_atten=True
+                        )
+                        if unused_layer is not None:
+                            out_emb = unused_layer(out_emb, fsdp_passthrough=True)
+                        out_emb = self._apply_deepstack(out_emb, layer_idx, visual_pos_masks, deepstack_visual_embeds)
+                    if layer in held_layers:
+                        held_layers.remove(layer)
+                    outputs_embeds.append(out_emb)
+                    start = end
+                inputs_embeds = outputs_embeds
+            finally:
+                # A failed QKV/attention/output call must not leave a unit held.
+                for layer in held_layers:
+                    layer.set_reshard_after_forward(True, recurse=False)
+                    layer.reshard()
 
         outputs_embeds = []
         for i, hidden_states in enumerate(inputs_embeds):

@@ -59,6 +59,28 @@ def capture(directory, rank, kwargs):
     sample['time'] = torch.full((count,), 0.5, dtype=sample['state'].dtype)
     atomic_save({'schema':1, 'rank':rank, 'source_batch':batch, 'probe_batch':count, 'kwargs':sample}, path)
 
+def compare_video_targets(directory, rank, future, current):
+    """Compare the first two teacher targets to the retained real probe on CPU."""
+    path = probe_path(directory, rank)
+    if not path.exists():
+        return None
+    reference = torch.load(path, map_location='cpu', weights_only=True)['kwargs']
+    comparisons = {}
+    for name, value in [('future_video_targets', future), ('future_video_current_patch', current)]:
+        target = reference.get(name)
+        if value is None or target is None or value[:len(target)].shape != target.shape:
+            continue
+        ref = target.float().flatten(1)
+        new = value[:len(target)].detach().cpu().float().flatten(1)
+        diff = new - ref
+        comparisons[name] = {
+            'relative_l2': (diff.norm(dim=1) / ref.norm(dim=1).clamp_min(1e-12)).tolist(),
+            'cosine': torch.nn.functional.cosine_similarity(new, ref).tolist(),
+            'max_abs': diff.abs().amax(dim=1).tolist(),
+        }
+    return comparisons
+
+
 def evaluate(directory, rank, output_dir, model, step):
     path = probe_path(directory, rank)
     raw = path.read_bytes()

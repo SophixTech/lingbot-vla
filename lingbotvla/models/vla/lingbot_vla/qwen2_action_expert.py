@@ -394,6 +394,29 @@ class Qwen2DecoderLayer(GradientCheckpointingLayer):
         ada_cond: Optional[torch.Tensor] = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> Tuple[torch.FloatTensor, Optional[Tuple[torch.FloatTensor, torch.FloatTensor]]]:
+        if kwargs.pop("fsdp_passthrough", False):
+            return hidden_states
+        text_layer = kwargs.pop("text_layer", None)
+        if text_layer is not None:
+            # The enclosing text and action FSDP forwards own all parameters
+            # for this entire layer. Calling their bodies here avoids re-entry.
+            text, action = hidden_states
+            text_qkv = text_layer.forward(text, compute_kqv=True)
+            action_qkv = self.forward(action, compute_kqv=True, ada_cond=ada_cond)
+            from transformers.models.qwen3_vl.modeling_qwen3_vl import apply_rotary_pos_emb
+            from .flash_dual_attention import dual_flash_attention
+            # Preserve both branches' original BF16 boundary before FP32 RoPE.
+            q, k, v = (torch.cat((left.bfloat16().float(), right.bfloat16().float()), dim=1)
+                       for left, right in zip(text_qkv, action_qkv))
+            cos, sin = kwargs["rotary_embedding"](q, kwargs["position_ids"])
+            q, k = apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=2)
+            attention = dual_flash_attention(q, k, v, kwargs["dual_metadata"])
+            split = text.shape[1]
+            text_out = text_layer.forward(text, attention, 0, split, output_atten=True)
+            action_out, logits = self.forward(
+                action, attention, split, split + action.shape[1], output_atten=True, ada_cond=ada_cond
+            )
+            return text_out, action_out, logits
         # Ensure input dtypes match weight dtype (needed for gradient checkpointing
         # recomputation where autocast context is lost)
         param_dtype = self.self_attn.q_proj.weight.dtype

@@ -515,14 +515,16 @@ def main():
     # Retain the actual FSDP2 root before torch.compile wraps it. Its recursive
     # switch controls the child FSDP groups as well as the root group.
     accumulation_fsdp_model = None
-    if os.environ.get("LINGBOT_FSDP_ACCUMULATE_NO_SYNC") == "1":
+    defer_sync = os.environ.get("LINGBOT_FSDP_ACCUMULATE_NO_SYNC") == "1"
+    keep_weights = os.environ.get("LINGBOT_FSDP_ACCUMULATE_KEEP_WEIGHTS") == "1"
+    if defer_sync or keep_weights:
         from torch.distributed._composable.fsdp import FSDPModule
         state = get_parallel_state()
         if (args.train.data_parallel_mode != "fsdp2" or not state.fsdp_enabled
                 or state.ep_enabled or not isinstance(model, FSDPModule)):
-            raise ValueError("FSDP accumulation without sync requires an FSDP2 data-parallel model without EP")
+            raise ValueError("FSDP accumulation controls require an FSDP2 data-parallel model without EP")
         accumulation_fsdp_model = model
-        logger.info_rank0("FSDP2 gradient synchronization deferred until final microbatch")
+        logger.info_rank0(f"FSDP2 non-final backward: defer_sync={defer_sync}, keep_weights={keep_weights}")
     logger.info_rank0(model)
     if args.train.use_compile:
         model = torch.compile(model)
@@ -753,10 +755,17 @@ def main():
             initial=global_step,
             disable=args.train.local_rank != 0,
         )
+    sampler_epoch_offset = 0
+    sampler_epoch = os.environ.get("LINGBOT_RESUME_SAMPLER_EPOCH")
+    if sampler_epoch is not None:
+        if not candidates or not loaded or args.train.resume_dataloader_state or int(sampler_epoch) < 0:
+            raise ValueError("Explicit resume sampler epoch requires a restored model and fresh loader")
+        sampler_epoch_offset = int(sampler_epoch) - start_epoch
+        logger.info_rank0(f"Resuming sampler at epoch {sampler_epoch} with seed {args.train.seed}")
     for epoch in range(start_epoch, args.train.num_train_epochs):
         current_epoch_for_eval = epoch + 1
         if hasattr(train_dataloader, "set_epoch"):
-            train_dataloader.set_epoch(epoch)
+            train_dataloader.set_epoch(epoch + sampler_epoch_offset)
 
         if not max_steps_driven:
             data_loader_tqdm = trange(
@@ -784,6 +793,7 @@ def main():
                 helper.print_example(example=micro_batches[0], rank=args.train.local_rank)
 
             total_loss, total_vla_loss, total_depth_loss, total_future_depth_loss, total_future_video_loss, total_seq_wise_loss, total_router_z_loss = 0, 0, 0, 0, 0, 0, 0
+            pending_loss_metrics = []
             depth_targets, depth_preds = None, None
             future_depth_targets, future_depth_preds = None, None
             future_video_targets, future_video_preds = None, None
@@ -859,6 +869,11 @@ def main():
                 if step_diag.file is not None:
                     step_diag.mark("teacher_forward_host")
                 if probe_record is not None:
+                    if endpoint_probe_dir and os.environ.get("LINGBOT_COMPARE_VIDEO_TARGETS") == "1":
+                        from lingbotvla.utils.endpoint_probe import compare_video_targets
+                        probe_record["teacher_comparison"] = compare_video_targets(
+                            endpoint_probe_dir, args.train.global_rank, future_video_targets, future_video_current_dino
+                        )
                     probe_record["model_input"] = fingerprint(micro_batch)
                     probe_record["video_targets"] = fingerprint(future_video_targets)
                     probe_record["cpu_rng_before_forward"] = fingerprint(torch.get_rng_state())
@@ -933,27 +948,21 @@ def main():
                 if accumulation_fsdp_model is not None:
                     from lingbotvla.distributed.fsdp2.accumulation import gradient_sync_for_microbatch
                     sync_context = gradient_sync_for_microbatch(
-                        accumulation_fsdp_model, micro_index == len(micro_batches) - 1
+                        accumulation_fsdp_model, micro_index == len(micro_batches) - 1,
+                        defer_sync=defer_sync, keep_weights=keep_weights,
                     )
                 with model_bwd_context, sync_context:
                     loss.backward()
 
                 if step_diag.file is not None:
                     step_diag.mark("backward_host")
-                total_loss += loss.item()
-                total_vla_loss += vla_loss.item()
-                if not (isinstance(depth_loss, int) or isinstance(depth_loss, float)):
-                    total_depth_loss += depth_loss.item()
-                if not (isinstance(future_depth_loss, int) or isinstance(future_depth_loss, float)):
-                    total_future_depth_loss += future_depth_loss.item()
-                if not (isinstance(future_video_loss, int) or isinstance(future_video_loss, float)):
-                    total_future_video_loss += future_video_loss.item()
-                if not (isinstance(seq_wise_loss, int) or isinstance(seq_wise_loss, float)):
-                    total_seq_wise_loss += seq_wise_loss.item()
-                if not (isinstance(router_z_loss, int) or isinstance(router_z_loss, float)):
-                    total_router_z_loss += router_z_loss.item() / len(micro_batches)
-                if step_diag.file is not None:
-                    step_diag.mark("loss_materialization")
+                # Keep logging scalars on device until the optimizer work has been
+                # enqueued. Detach so retaining them cannot keep autograd graphs alive.
+                pending_loss_metrics.append(tuple(
+                    value.detach() if torch.is_tensor(value) else value
+                    for value in (loss, vla_loss, depth_loss, future_depth_loss,
+                                  future_video_loss, seq_wise_loss, router_z_loss)
+                ))
                 del micro_batch
             # --- TEMP gate-gradient probe (GATE_GRAD_PROBE=1): dump router gate grad
             # magnitude vs routed-expert grad, plus per-expert symmetry, pre-clip. ---
@@ -1011,6 +1020,24 @@ def main():
             optimizer.zero_grad()
             if step_diag.file is not None:
                 step_diag.mark("zero_grad_host")
+            # Preserve the original per-microbatch Python scalar accumulation
+            # and router division order for logging, after GPU work is queued.
+            for (loss, vla_loss, depth_loss, future_depth_loss, future_video_loss,
+                 seq_wise_loss, router_z_loss) in pending_loss_metrics:
+                total_loss += loss.item()
+                total_vla_loss += vla_loss.item()
+                if not isinstance(depth_loss, (int, float)):
+                    total_depth_loss += depth_loss.item()
+                if not isinstance(future_depth_loss, (int, float)):
+                    total_future_depth_loss += future_depth_loss.item()
+                if not isinstance(future_video_loss, (int, float)):
+                    total_future_video_loss += future_video_loss.item()
+                if not isinstance(seq_wise_loss, (int, float)):
+                    total_seq_wise_loss += seq_wise_loss.item()
+                if not isinstance(router_z_loss, (int, float)):
+                    total_router_z_loss += router_z_loss.item() / len(micro_batches)
+            if step_diag.file is not None:
+                step_diag.mark("loss_materialization")
             if hasattr(grad_norm, "full_tensor"):
                 grad_norm = grad_norm.full_tensor().item()
 
