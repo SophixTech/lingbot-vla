@@ -1,4 +1,6 @@
+import os
 import einops
+from .deepstack import add_camera_tokens, camera_tokens
 import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
@@ -32,6 +34,8 @@ from .utils import (
     sample_beta,
 )
 from .flex_attention import build_block_mask, flex_attention_forward, flex_attention_with_block_mask
+from .flash_dual_attention import prepare_dual_attention, dual_flash_attention
+from .position_ids import structured_prefix_position_ids
 from lingbotvla.models.loader import LingBotVLAWeightLoader
 from lingbotvla.ops.triton_moe_loss import triton_sequence_wise_balance_loss
 from lingbotvla.models.vla.lingbot_vla.qwen2_action_expert import (
@@ -124,6 +128,7 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
     def __init__(self, config: QwenvlWithExpertV2Config, eval=False):
         super().__init__(config=config)
         self.config = config
+        self.dense_camera_tokens = getattr(config, "dense_deepstack", False)
         vlm_config = AutoConfig.from_pretrained(self.config.tokenizer_path)
         if self.config.vocab_size not in (0, 257152):
             vlm_config.text_config.vocab_size = self.config.vocab_size
@@ -146,6 +151,9 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
             )
 
         self._install_moe_blocks()
+        self.cache_camera_grid = getattr(config, "vision_grid_cache", False)
+        self.qwenvl.visual.use_eager_interpolation = getattr(config, "vision_eager_interpolation", False)
+        self.share_camera_positions = os.environ.get("LINGBOT_VISION_UNIQUE_GRID") == "1"
         self.pos_embeds = None
         self.position_embeddings = None
         self.cu_seqlens = None
@@ -216,26 +224,34 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
         pixel_values: torch.FloatTensor,
         image_grid_thw: torch.LongTensor,
     ):
-        precompute_grid_thw = getattr(self.config, "precompute_grid_thw", False)
-        if precompute_grid_thw and self.position_embeddings is None:
-            (
-                self.pos_embeds,
-                self.position_embeddings,
-                self.cu_seqlens,
-                self.visual_split_sizes,
-                self.visual_max_seqlen,
-            ) = self.qwenvl.visual.preprcess_grid_thw(grid_thw=image_grid_thw)
-        image_embeds, deepstack_image_embeds = self.qwenvl.visual(
-            pixel_values,
-            grid_thw=image_grid_thw,
-            pos_embeds=self.pos_embeds,
-            position_embeddings=self.position_embeddings,
-            cu_seqlens=self.cu_seqlens,
-            max_seqlen=self.visual_max_seqlen,
-        )
-        split_sizes = self.visual_split_sizes
-        if split_sizes is None:
-            split_sizes = (image_grid_thw.prod(-1) // self.qwenvl.visual.spatial_merge_size**2).tolist()
+        if self.cache_camera_grid:
+            from .vision_grid import camera_geometry
+            rope, cu, split_sizes, longest, plan = camera_geometry(
+                self.qwenvl.visual, image_grid_thw, self.share_camera_positions)
+            image_embeds, deepstack_image_embeds = self.qwenvl.visual(
+                pixel_values, grid_thw=image_grid_thw, position_embeddings=rope,
+                cu_seqlens=cu, max_seqlen=longest, interpolation_plan=plan)
+        else:
+            precompute_grid_thw = getattr(self.config, "precompute_grid_thw", False)
+            if precompute_grid_thw and self.position_embeddings is None:
+                (
+                    self.pos_embeds,
+                    self.position_embeddings,
+                    self.cu_seqlens,
+                    self.visual_split_sizes,
+                    self.visual_max_seqlen,
+                ) = self.qwenvl.visual.preprcess_grid_thw(grid_thw=image_grid_thw)
+            image_embeds, deepstack_image_embeds = self.qwenvl.visual(
+                pixel_values,
+                grid_thw=image_grid_thw,
+                pos_embeds=self.pos_embeds,
+                position_embeddings=self.position_embeddings,
+                cu_seqlens=self.cu_seqlens,
+                max_seqlen=self.visual_max_seqlen,
+            )
+            split_sizes = self.visual_split_sizes
+            if split_sizes is None:
+                split_sizes = (image_grid_thw.prod(-1) // self.qwenvl.visual.spatial_merge_size**2).tolist()
         image_chunks = list(torch.split(image_embeds, split_sizes))
         deepstack_chunks = [
             list(torch.split(deepstack_embeds, split_sizes))
@@ -301,10 +317,13 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
             and visual_pos_masks is not None
             and layer_idx < len(deepstack_visual_embeds)
         ):
+            features = deepstack_visual_embeds[layer_idx]
+            if self.dense_camera_tokens and features.ndim == 3:
+                return add_camera_tokens(hidden_states, visual_pos_masks, features)
             hidden_states = self.qwenvl.model.language_model._deepstack_process(
                 hidden_states,
                 visual_pos_masks,
-                deepstack_visual_embeds[layer_idx],
+                features,
             )
         return hidden_states
 
@@ -320,6 +339,7 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
         ada_cond: List[torch.FloatTensor] = None,
         visual_pos_masks: Optional[torch.Tensor] = None,
         deepstack_visual_embeds: Optional[list[torch.Tensor]] = None,
+        dual_attention_metadata=None,
     ):
         models = [self.qwenvl.model.language_model, self.qwen_expert.model]
         num_layers = self.qwenvl.config.text_config.num_hidden_layers
@@ -331,76 +351,126 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
             f"(got action={action_num_layers}, vlm={num_layers})."
         )
 
+        # The marked FSDP units have full resharding configured at wrapping.
+        # Restrict the temporary hold to gradient-enabled training forwards.
+        hold_split_fsdp = self.training and torch.is_grad_enabled()
         for layer_idx in range(num_layers):
-            query_states = []
-            key_states = []
-            value_states = []
-            for i, hidden_states in enumerate(inputs_embeds):
-                if hidden_states is None:
-                    continue
-                if i == 1:
-                    q, k, v = models[i].layers[layer_idx](
-                        hidden_states, compute_kqv=True, ada_cond=ada_cond
-                    )
-                else:
-                    q, k, v = models[i].layers[layer_idx](hidden_states, compute_kqv=True)
-                query_states.append(q.float())
-                key_states.append(k.float())
-                value_states.append(v.float())
-
-            query_states = torch.cat(query_states, dim=1)
-            key_states = torch.cat(key_states, dim=1)
-            value_states = torch.cat(value_states, dim=1)
-            query_states, key_states = self.apply_mrope(query_states, key_states, position_ids)
-            key_states, value_states, past_key_values = self.handle_kv_cache(
-                key_states,
-                value_states,
-                layer_idx,
-                past_key_values=past_key_values,
-                use_cache=use_cache,
-                fill_kv_cache=fill_kv_cache,
-            )
-            if self.config.attention_implementation == "flex_cached":
-                if layer_idx == 0:
-                    _full_len = query_states.shape[1]
-                    _full_block_mask = build_block_mask(
-                        attention_mask,
-                        self.qwenvl.config.text_config.num_attention_heads,
-                        _full_len,
-                        _full_len,
-                    )
-                att_output = flex_attention_with_block_mask(
-                    query_states, key_states, value_states, _full_block_mask, query_states.shape[1]
+            text_layer, action_layer = models[0].layers[layer_idx], models[1].layers[layer_idx]
+            if (getattr(text_layer, "_lingbot_joint_dual", False)
+                    and getattr(action_layer, "_lingbot_joint_dual", False)
+                    and dual_attention_metadata is not None and not use_cache and past_key_values is None
+                    and all(h is not None for h in inputs_embeds)):
+                text_out, action_out, logits = text_layer(
+                    tuple(inputs_embeds), paired_action_layer=action_layer,
+                    rotary_embedding=self.qwenvl.model.language_model.rotary_emb, dual_metadata=dual_attention_metadata,
+                    position_ids=position_ids, ada_cond=ada_cond,
                 )
-            else:
-                att_output = self.attention_interface(query_states, key_states, value_states, attention_mask)
+                inputs_embeds = [
+                    self._apply_deepstack(text_out, layer_idx, visual_pos_masks, deepstack_visual_embeds),
+                    action_out,
+                ]
+                if logits is not None:
+                    router_logits_list.append(logits)
+                continue
+            # Single-branch inference still enters both members. Return the
+            # active result through the unused member so FSDP sees the real output.
+            unused_layer = None
+            if getattr(text_layer, "_lingbot_joint_group", False) and any(h is None for h in inputs_embeds):
+                unused_layer = text_layer if inputs_embeds[0] is None else action_layer
+            held_layers = []
+            try:
+                query_states = []
+                key_states = []
+                value_states = []
+                for i, hidden_states in enumerate(inputs_embeds):
+                    if hidden_states is None:
+                        continue
+                    layer = models[i].layers[layer_idx]
+                    if hold_split_fsdp and getattr(layer, "_lingbot_split_forward_reshard", False):
+                        layer.set_reshard_after_forward(False, recurse=False)
+                        held_layers.append(layer)
+                    if i == 1:
+                        q, k, v = models[i].layers[layer_idx](
+                            hidden_states, compute_kqv=True, ada_cond=ada_cond
+                        )
+                    else:
+                        q, k, v = models[i].layers[layer_idx](hidden_states, compute_kqv=True)
+                    if unused_layer is not None:
+                        q, k, v = unused_layer((q, k, v), fsdp_passthrough=True)
+                    query_states.append(q.float())
+                    key_states.append(k.float())
+                    value_states.append(v.float())
 
-            outputs_embeds = []
-            start = 0
-            for i, hidden_states in enumerate(inputs_embeds):
-                if hidden_states is None:
-                    outputs_embeds.append(None)
-                    continue
-                end = start + hidden_states.shape[1]
-                if i == 1:
-                    out_emb, router_logits = models[i].layers[layer_idx](
-                        hidden_states,
-                        att_output,
-                        start,
-                        end,
-                        output_atten=True,
-                        ada_cond=ada_cond,
+                query_states = torch.cat(query_states, dim=1)
+                key_states = torch.cat(key_states, dim=1)
+                value_states = torch.cat(value_states, dim=1)
+                query_states, key_states = self.apply_mrope(query_states, key_states, position_ids)
+                key_states, value_states, past_key_values = self.handle_kv_cache(
+                    key_states,
+                    value_states,
+                    layer_idx,
+                    past_key_values=past_key_values,
+                    use_cache=use_cache,
+                    fill_kv_cache=fill_kv_cache,
+                )
+                if dual_attention_metadata is not None:
+                    att_output = dual_flash_attention(query_states, key_states, value_states, dual_attention_metadata)
+                elif self.config.attention_implementation in ("flex_cached", "flex_cached_bf16", "flash_dual_bf16", "flash_dual_dense_bf16"):
+                    if layer_idx == 0:
+                        _full_len = query_states.shape[1]
+                        _full_block_mask = build_block_mask(
+                            attention_mask,
+                            self.qwenvl.config.text_config.num_attention_heads,
+                            _full_len,
+                            _full_len,
+                        )
+                    att_output = flex_attention_with_block_mask(
+                        query_states, key_states, value_states, _full_block_mask, query_states.shape[1],
+                        compute_dtype=(torch.bfloat16 if self.config.attention_implementation in ("flex_cached_bf16", "flash_dual_bf16", "flash_dual_dense_bf16") else torch.float32),
                     )
-                    if router_logits is not None:
-                        router_logits_list.append(router_logits)
                 else:
-                    out_emb = models[i].layers[layer_idx](
-                        hidden_states, att_output, start, end, output_atten=True
-                    )
-                    out_emb = self._apply_deepstack(out_emb, layer_idx, visual_pos_masks, deepstack_visual_embeds)
-                outputs_embeds.append(out_emb)
-                start = end
-            inputs_embeds = outputs_embeds
+                    att_output = self.attention_interface(query_states, key_states, value_states, attention_mask)
+
+                outputs_embeds = []
+                start = 0
+                for i, hidden_states in enumerate(inputs_embeds):
+                    if hidden_states is None:
+                        outputs_embeds.append(None)
+                        continue
+                    end = start + hidden_states.shape[1]
+                    layer = models[i].layers[layer_idx]
+                    if layer in held_layers:
+                        layer.set_reshard_after_forward(True, recurse=False)
+                    if i == 1:
+                        out_emb, router_logits = models[i].layers[layer_idx](
+                            hidden_states,
+                            att_output,
+                            start,
+                            end,
+                            output_atten=True,
+                            ada_cond=ada_cond,
+                        )
+                        if unused_layer is not None:
+                            out_emb, router_logits = unused_layer((out_emb, router_logits), fsdp_passthrough=True)
+                        if router_logits is not None:
+                            router_logits_list.append(router_logits)
+                    else:
+                        out_emb = models[i].layers[layer_idx](
+                            hidden_states, att_output, start, end, output_atten=True
+                        )
+                        if unused_layer is not None:
+                            out_emb = unused_layer(out_emb, fsdp_passthrough=True)
+                        out_emb = self._apply_deepstack(out_emb, layer_idx, visual_pos_masks, deepstack_visual_embeds)
+                    if layer in held_layers:
+                        held_layers.remove(layer)
+                    outputs_embeds.append(out_emb)
+                    start = end
+                inputs_embeds = outputs_embeds
+            finally:
+                # A failed QKV/attention/output call must not leave a unit held.
+                for layer in held_layers:
+                    layer.set_reshard_after_forward(True, recurse=False)
+                    layer.reshard()
 
         outputs_embeds = []
         for i, hidden_states in enumerate(inputs_embeds):
@@ -417,8 +487,8 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
         if self.config.attention_implementation == "flex":
             print("=====Using Flex Attn=====")
             return flex_attention_forward
-        if self.config.attention_implementation == "flex_cached":
-            print("=====Using Flex Cached (prebuilt BlockMask) Attn=====")
+        if self.config.attention_implementation in ("flex_cached", "flex_cached_bf16", "flash_dual_bf16", "flash_dual_dense_bf16"):
+            print(f"Using {self.config.attention_implementation} attention")
             return flex_attention_forward
         if self.config.attention_implementation == "eager":
             print("=====Using Eager Attn=====")
@@ -450,6 +520,9 @@ class FlowMatchingV2(FlowMatchingV1):
             "adanorm_time",
             "final_norm_adanorm",
             "precompute_grid_thw",
+            "vision_grid_cache",
+            "vision_eager_interpolation",
+            "dense_deepstack",
             "vit_attn_implementation",
             "use_moe",
             "bias_update_speed",
@@ -477,7 +550,6 @@ class FlowMatchingV2(FlowMatchingV1):
 
         self.config.align_params = getattr(self.config, "align_params", None) or {}
         if self.config.align_params != {}:
-            self.steps = 0
             self.use_depth_align = True
             self.init_depth_heads(self.config.align_params)
             self.use_future_video = self.config.align_params.get("use_future_video", False)
@@ -538,7 +610,6 @@ class FlowMatchingV2(FlowMatchingV1):
             img_masks = img_masks.unsqueeze(0)
 
         cfg = self.qwenvl_with_expert.qwenvl.config
-        visual_token_id = cfg.image_token_id
 
         if getattr(self.config, "qwen3vl_use_vision_boundaries", True):
             start_emb = self.qwenvl_with_expert.embed_special_token(
@@ -552,30 +623,15 @@ class FlowMatchingV2(FlowMatchingV1):
             image_pad_masks = einops.repeat(img_masks, "b n -> b n l", l=image_token_len)
             image_visual_masks = torch.zeros_like(image_pad_masks)
             image_visual_masks[:, :, 1 : 1 + num_patch] = einops.repeat(img_masks, "b n -> b n l", l=num_patch)
-            fake_image_ids = torch.full(
-                (bsize, num_images, image_token_len),
-                visual_token_id,
-                dtype=torch.long,
-                device=device,
-            )
-            fake_image_ids[:, :, 0] = cfg.vision_start_token_id
-            fake_image_ids[:, :, -1] = cfg.vision_end_token_id
         else:
             img_chunks = img_emb
             image_token_len = num_patch
             image_pad_masks = einops.repeat(img_masks, "b n -> b n l", l=image_token_len)
             image_visual_masks = image_pad_masks
-            fake_image_ids = torch.full(
-                (bsize, num_images, image_token_len),
-                visual_token_id,
-                dtype=torch.long,
-                device=device,
-            )
 
         img_emb = einops.rearrange(img_chunks, "b n l d -> b (n l) d")
         image_pad_masks = einops.rearrange(image_pad_masks, "b n l -> b (n l)")
         visual_pos_masks = einops.rearrange(image_visual_masks, "b n l -> b (n l)")
-        fake_image_ids = einops.rearrange(fake_image_ids, "b n l -> b (n l)")
 
         lang_emb = self.qwenvl_with_expert.embed_language_tokens(lang_tokens).to(dtype=embed_dtype)
 
@@ -591,12 +647,6 @@ class FlowMatchingV2(FlowMatchingV1):
                 device=device,
                 dtype=lang_masks.dtype
             )
-            fake_align_ids = torch.full(
-                (bsize, self.num_task_tokens),
-                cfg.text_config.eos_token_id,
-                dtype=torch.long,
-                device=device
-            )
 
             current_task = _get_align_tokens(self.depth_align_embs)
             if (
@@ -611,21 +661,12 @@ class FlowMatchingV2(FlowMatchingV1):
             align_embs = current_task.repeat(img_emb.size(0), 1, 1).to(img_emb.device, img_emb.dtype)
             parts = [img_emb]
             masks = [image_pad_masks]
-            input_ids = [fake_image_ids]
             visual_masks = [visual_pos_masks]
 
-            def _append(
-                tokens,
-                token_masks,
-                token_ids,
-                token_visual_masks=None,
-            ):
+            def _append(tokens, token_masks):
                 parts.append(tokens)
                 masks.append(token_masks)
-                input_ids.append(token_ids)
-                if token_visual_masks is None:
-                    token_visual_masks = torch.zeros_like(token_masks)
-                visual_masks.append(token_visual_masks)
+                visual_masks.append(torch.zeros_like(token_masks))
 
             future_align_embs = None
             if self.use_future_depth:
@@ -664,13 +705,9 @@ class FlowMatchingV2(FlowMatchingV1):
                 ),
             ):
                 if segment_name == "language":
-                    _append(
-                        lang_emb,
-                        lang_masks,
-                        lang_tokens.to(device),
-                    )
+                    _append(lang_emb, lang_masks)
                 elif segment_name == "current_depth":
-                    _append(align_embs, align_pad_masks, fake_align_ids)
+                    _append(align_embs, align_pad_masks)
                 elif segment_name == "future_video_cls":
                     future_video_cls_align_emb = self.future_video_cls_align_emb.weight.repeat(
                         img_emb.size(0), 1, 1
@@ -681,31 +718,23 @@ class FlowMatchingV2(FlowMatchingV1):
                         device=device,
                         dtype=lang_masks.dtype,
                     )
-                    fake_cls_align_ids = torch.full(
-                        (bsize, 1),
-                        cfg.text_config.eos_token_id,
-                        dtype=torch.long,
-                        device=device,
-                    )
-                    _append(future_video_cls_align_emb, cls_align_pad_masks, fake_cls_align_ids)
+                    _append(future_video_cls_align_emb, cls_align_pad_masks)
                 elif segment_name == "future_video":
                     future_video_align_embs = _get_align_tokens(self.future_video_align_embs).repeat(
                         img_emb.size(0), 1, 1
                     ).to(img_emb.device, img_emb.dtype)
-                    _append(future_video_align_embs, align_pad_masks, fake_align_ids)
+                    _append(future_video_align_embs, align_pad_masks)
                 elif segment_name == "future_depth":
-                    _append(future_align_embs, align_pad_masks, fake_align_ids)
+                    _append(future_align_embs, align_pad_masks)
                 else:
                     raise ValueError(f"Unsupported prefix query segment: {segment_name}")
 
             embs = torch.cat(parts, dim=1)
             pad_masks = torch.cat(masks, dim=1)
-            prefix_input_ids = torch.cat(input_ids, dim=1)
             full_visual_pos_masks = torch.cat(visual_masks, dim=1)
         else:
             embs = torch.cat([img_emb, lang_emb], dim=1)
             pad_masks = torch.cat([image_pad_masks, lang_masks], dim=1)
-            prefix_input_ids = torch.cat([fake_image_ids, lang_tokens.to(device)], dim=1)
             full_visual_pos_masks = torch.cat([visual_pos_masks, torch.zeros_like(lang_masks)], dim=1)
 
         if getattr(self.config, "vlm_causal", False):
@@ -713,20 +742,17 @@ class FlowMatchingV2(FlowMatchingV1):
         else:
             att_masks = torch.zeros((bsize, embs.shape[1]), device=device, dtype=torch.bool)
 
-        flat_img_masks = einops.rearrange(img_masks, "b n -> (b n)")
-        rope_grid_thw = flat_grid_thw[flat_img_masks]
-        if rope_grid_thw.numel() == 0:
-            rope_grid_thw = flat_grid_thw[:1]
-        prefix_position_ids = self.qwenvl_with_expert.build_prefix_position_ids(
-            prefix_input_ids,
-            pad_masks.long(),
-            image_grid_thw=rope_grid_thw,
-            video_grid_thw=None,
+        prefix_position_ids = structured_prefix_position_ids(
+            pad_masks, img_masks, flat_grid_thw, num_patch,
+            self.qwenvl_with_expert.qwenvl.config.vision_config.spatial_merge_size,
+            getattr(self.config, "qwen3vl_use_vision_boundaries", True),
         )
-        filtered_deepstack = []
-        img_visual_only = einops.repeat(img_masks, "b n -> b n l", l=num_patch)
-        for deepstack in deepstack_embs:
-            filtered_deepstack.append(deepstack[img_visual_only])
+        if self.qwenvl_with_expert.dense_camera_tokens:
+            boundaries = getattr(self.config, "qwen3vl_use_vision_boundaries", True)
+            filtered_deepstack = [camera_tokens(x, boundaries) for x in deepstack_embs]
+        else:
+            img_visual_only = einops.repeat(img_masks, "b n -> b n l", l=num_patch)
+            filtered_deepstack = [x[img_visual_only] for x in deepstack_embs]
 
         result = (
             embs,
@@ -781,6 +807,7 @@ class FlowMatchingV2(FlowMatchingV1):
         future_video_targets=None,
         future_video_cls_targets=None,
         future_video_current_patch=None,
+        all_prefix_tokens_valid=None,
     ) -> Tensor:
         dtype = state.dtype
         device = state.device
@@ -812,23 +839,35 @@ class FlowMatchingV2(FlowMatchingV1):
         )
 
         pad_masks = torch.cat([prefix_pad_masks, suffix_pad_masks], dim=1)
-        att_masks = torch.cat([prefix_att_masks, suffix_att_masks], dim=1)
-        att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
         prefix_len = prefix_pad_masks.shape[1]
-        if self.block_future_depth_to_action:
-            att_2d_masks = block_suffix_to_fv_(
-                att_2d_masks,
-                suffix_row_start=prefix_len,
-                prefix_len=prefix_len,
-                num_task_tokens=self.num_task_tokens,
-            )
-
-        att_2d_masks = self._block_suffix_to_future_video_if_enabled_(
-            att_2d_masks,
-            suffix_row_start=prefix_len,
-            prefix_len=prefix_len,
-        )
         position_ids = self._build_full_position_ids(prefix_position_ids, prefix_pad_masks, suffix_pad_masks)
+
+        # Only the standard full-sequence training mask has this decomposition.
+        # Other configurations and inference use the bf16 FlexAttention path.
+        dual_metadata = None
+        att_2d_masks = None
+        if (self.config.attention_implementation in ("flash_dual_bf16", "flash_dual_dense_bf16")
+                and self.training and getattr(self.config, "vlm_causal", False)
+                and not self.config.use_cache
+                and not self.block_future_depth_to_action
+                and not getattr(self, "block_suffix_to_future_video", False)
+                and suffix_embs.shape[1] > 1):
+            dual_metadata = prepare_dual_attention(
+                pad_masks, prefix_len + 1,
+                use_dense=self.config.attention_implementation == "flash_dual_dense_bf16",
+                all_valid=all_prefix_tokens_valid,
+            )
+        else:
+            att_masks = torch.cat([prefix_att_masks, suffix_att_masks], dim=1)
+            att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
+            if self.block_future_depth_to_action:
+                att_2d_masks = block_suffix_to_fv_(
+                    att_2d_masks, suffix_row_start=prefix_len, prefix_len=prefix_len,
+                    num_task_tokens=self.num_task_tokens,
+                )
+            att_2d_masks = self._block_suffix_to_future_video_if_enabled_(
+                att_2d_masks, suffix_row_start=prefix_len, prefix_len=prefix_len,
+            )
 
         (outputs_embeds, suffix_out), _, router_logits_list = self.qwenvl_with_expert.forward(
             attention_mask=att_2d_masks,
@@ -841,12 +880,19 @@ class FlowMatchingV2(FlowMatchingV1):
             ada_cond=time_embs if getattr(self.config, "adanorm_time", False) else None,
             visual_pos_masks=visual_pos_masks,
             deepstack_visual_embeds=deepstack_visual_embeds,
+            dual_attention_metadata=dual_metadata,
         )
         align_metrics = {}
         if self.config.align_params != {}:
-            loss_depth, loss_future_depth, depth_preds, future_depth_preds = self.depth_emb_forward(outputs_embeds, depth_targets, img_masks,future_depth_targets,)
-            loss_depth = loss_depth * self.config.align_params["depth_loss_weight"]
-            loss_future_depth = loss_future_depth * self.config.align_params.get("future_depth_loss_weight", 1.0)
+            # Keep shared query tokens and checkpoint structure for video alignment,
+            # while skipping both depth prediction heads and their auxiliary losses.
+            if self.config.align_params.get("enable_depth_supervision", True):
+                loss_depth, loss_future_depth, depth_preds, future_depth_preds = self.depth_emb_forward(outputs_embeds, depth_targets, img_masks,future_depth_targets,)
+                loss_depth = loss_depth * self.config.align_params["depth_loss_weight"]
+                loss_future_depth = loss_future_depth * self.config.align_params.get("future_depth_loss_weight", 1.0)
+            else:
+                loss_depth = loss_future_depth = 0
+                depth_preds = future_depth_preds = None
             loss_future_video = 0
             future_video_preds = None
             current_video_preds = None
@@ -887,7 +933,6 @@ class FlowMatchingV2(FlowMatchingV1):
                 align_metrics["align/future_video_loss_weighted"] = (loss_video * video_weight).detach()
                 align_metrics["align/video_loss"] = video_total_loss.detach()
                 align_metrics["align/video_loss_weighted"] = loss_future_video.detach()
-            self.steps += 1
         else:
             loss_depth = 0
             loss_future_depth = 0
@@ -1251,6 +1296,8 @@ class LingbotVlaV2Policy(PreTrainedModel):
         future_video_targets=None,
         future_video_cls_targets=None,
         future_video_current_patch=None,
+        action_loss_mask=None,
+        all_prefix_tokens_valid=None,
         **kwargs
     ) -> tuple[Tensor, dict[str, Tensor]]:
         loss_dict = {}
@@ -1285,21 +1332,34 @@ class LingbotVlaV2Policy(PreTrainedModel):
             future_video_targets=future_video_targets,
             future_video_cls_targets=future_video_cls_targets,
             future_video_current_patch=future_video_current_patch,
+            all_prefix_tokens_valid=all_prefix_tokens_valid,
         )
 
-        if joint_mask is not None:
-            if "repeat" in self.config.loss_type:
-                joint_mask = joint_mask.repeat(2, 1, 1)
-            assert len(joint_mask.shape) == 3
-            
-            masked_losses = losses * joint_mask
-            valid_counts = joint_mask.sum(dim=(1, 2)).clamp(min=1)
-            batch_mean_losses = masked_losses.sum(dim=(1, 2)) / valid_counts
-            loss_vla = masked_losses.sum() / joint_mask.sum().clamp(min=1)
-        else:
-            losses = losses[:, :, : self.config.action_dim]
-            batch_mean_losses = losses.mean(dim=(1, 2))
-            loss_vla = losses.mean()
+        # Structural validity, episode padding and supervision selection are independent.
+        if joint_mask is None:
+            losses = losses[:, :, :self.config.action_dim]
+        valid = torch.ones_like(losses, dtype=torch.bool)
+        for name, mask in (("joint_mask", joint_mask),
+                           ("action_is_pad", action_is_pad),
+                           ("action_loss_mask", action_loss_mask)):
+            if mask is None:
+                continue
+            if "repeat" in self.config.loss_type and mask.shape[0] * 2 == losses.shape[0]:
+                mask = mask.repeat(2, *([1] * (mask.ndim - 1)))
+            mask = mask.to(device=losses.device, dtype=torch.bool)
+            if name == "action_is_pad":
+                if mask.shape != losses.shape[:2]:
+                    raise ValueError("action_is_pad must have shape [B, T]")
+                mask = ~mask.unsqueeze(-1)
+            elif mask.ndim == 2 and mask.shape == (losses.shape[0], losses.shape[2]):
+                mask = mask.unsqueeze(1)
+            elif name != "joint_mask" or mask.shape != losses.shape:
+                raise ValueError(f"{name} must have shape [B, D] (joint_mask also accepts [B, T, D])")
+            valid = valid & mask
+        masked_losses = losses.masked_fill(~valid, 0)
+        valid_counts = valid.sum(dim=(1, 2)).clamp(min=1)
+        batch_mean_losses = masked_losses.sum(dim=(1, 2)) / valid_counts
+        loss_vla = masked_losses.sum() / valid.sum().clamp(min=1)
 
         loss_dict["batch_mean_losses"] = batch_mean_losses.detach()
         total_loss = (

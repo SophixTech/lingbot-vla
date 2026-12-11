@@ -314,6 +314,8 @@ class VLADataCollatorWithPacking(DataCollator):
     #     metadata={"help": "features to concat in chunk, e,g, actions ."},
     # )
 
+    trim_language_padding: bool = False
+
     state_features: List = field(
         default_factory=lambda: [
             "state",
@@ -324,6 +326,7 @@ class VLADataCollatorWithPacking(DataCollator):
             "action_is_pad",
             "actions",
             "joint_mask",
+            "action_loss_mask",
             "state_joint_mask",
             "image_grid_thw",
             "label",
@@ -345,4 +348,17 @@ class VLADataCollatorWithPacking(DataCollator):
                     [feature[input_name] for feature in features if input_name in feature]
                 )
 
+        if self.trim_language_padding:
+            tokens, mask = batch.get("lang_tokens"), batch.get("lang_masks")
+            # This runs in the CPU collator. Keep unusual input layouts and an
+            # entirely empty mask on the original path.
+            if (isinstance(tokens, torch.Tensor) and isinstance(mask, torch.Tensor)
+                    and tokens.device.type == "cpu" and mask.device.type == "cpu"
+                    and tokens.ndim == 2 and tokens.shape == mask.shape
+                    and mask.dtype == torch.bool and mask.numel()):
+                valid_columns = mask.any(dim=0).nonzero(as_tuple=True)[0]
+                if valid_columns.numel():
+                    end = int(valid_columns[-1]) + 1
+                    batch["lang_tokens"] = tokens[:, :end]
+                    batch["lang_masks"] = mask[:, :end]
         return batch

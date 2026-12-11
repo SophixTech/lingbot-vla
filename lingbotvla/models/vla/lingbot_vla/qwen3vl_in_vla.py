@@ -174,6 +174,12 @@ class Qwen3VLTextDecoderLayer(GradientCheckpointingLayer):
         output_atten: bool = False,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> Tuple[torch.FloatTensor, Optional[Tuple[torch.FloatTensor, torch.FloatTensor]]]:
+        if kwargs.pop("fsdp_passthrough", False):
+            return hidden_states
+        paired_action_layer = kwargs.pop("paired_action_layer", None)
+        if paired_action_layer is not None:
+            # Both original decoder modules remain the FSDP/DCP owners.
+            return paired_action_layer(hidden_states, text_layer=self, **kwargs)
         param_dtype = self.self_attn.q_proj.weight.dtype
         hidden_states = hidden_states.to(param_dtype)
         if att_output is not None:
@@ -222,6 +228,13 @@ class Qwen3VLTextDecoderLayer(GradientCheckpointingLayer):
 
 
 class Qwen3VLTextModel(_Qwen3VLTextModel):
+    def _deepstack_process(self, hidden_states, visual_pos_masks, visual_embeds):
+        # Scatter the compact visual sequence without boolean advanced indexing.
+        mask = visual_pos_masks.to(hidden_states.device).unsqueeze(-1).expand_as(hidden_states)
+        visual_embeds = visual_embeds.to(hidden_states.device, hidden_states.dtype)
+        visual = torch.zeros_like(hidden_states).masked_scatter(mask, visual_embeds)
+        return torch.where(mask, hidden_states + visual, hidden_states)
+
     def __init__(self, config: Qwen3VLTextConfig):
         Qwen3VLPreTrainedModel.__init__(self, config)
         self.padding_idx = config.pad_token_id
@@ -288,10 +301,17 @@ def forward_without_grid_thw(
 ) -> torch.Tensor:
     hidden_states = self.patch_embed(hidden_states)
 
-    if pos_embeds is None or position_embeddings is None or cu_seqlens is None or max_seqlen is None:
-        pos_embeds, position_embeddings, cu_seqlens, _, max_seqlen = self.preprcess_grid_thw(grid_thw)
-    if pos_embeds is None:
-        pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
+    plan = kwargs.pop("interpolation_plan", None)
+    if plan is not None:
+        from .vision_grid import interpolate_current_weights, interpolate_eager
+        interpolation = (interpolate_eager if getattr(self, "use_eager_interpolation", False)
+                         else interpolate_current_weights)
+        pos_embeds = interpolation(self.pos_embed, plan)
+    else:
+        if pos_embeds is None or position_embeddings is None or cu_seqlens is None or max_seqlen is None:
+            pos_embeds, position_embeddings, cu_seqlens, _, max_seqlen = self.preprcess_grid_thw(grid_thw)
+        if pos_embeds is None:
+            pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
 
     hidden_states = hidden_states + pos_embeds
     seq_len, _ = hidden_states.size()

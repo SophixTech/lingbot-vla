@@ -139,43 +139,31 @@ def build_block_mask(
 ):
     """
     Build a reusable BlockMask from a 3D attention mask [B, Q, KV].
-    This allocates the dense 4D mask once; the returned BlockMask can be reused across layers.
+    The returned BlockMask is shared across heads and reused across layers.
     """
-    from torch.nn.attention.flex_attention import (
-        _mask_mod_signature,
-        _round_up_to_multiple,
-        create_block_mask,
-        create_mask,
-    )
+    from torch.nn.attention.flex_attention import _round_up_to_multiple, create_block_mask
 
-    causal_mask = attention_mask_3d[:, None, :, :].expand(-1, num_heads, -1, -1).contiguous()
-    b_mask, h_mask = causal_mask.shape[0], causal_mask.shape[1]
-
+    # The mask is identical for every query head. Build one head and let
+    # FlexAttention broadcast its block metadata across heads. Keeping the
+    # batch dimension preserves sample-specific padding and task masks.
+    b_mask = attention_mask_3d.shape[0]
     q_len_rounded = _round_up_to_multiple(q_len, block_size)
     kv_len_rounded = _round_up_to_multiple(kv_len, block_size)
-
-    pad_q = q_len_rounded - q_len
-    pad_k = kv_len_rounded - kv_len
-    padded_mask = F.pad(causal_mask, (0, pad_k, 0, pad_q), value=0.0)
-
-    def precomputed_mask_factory(precomputed_mask: torch.Tensor):
-        def mask_mod(b, h, q_idx, kv_idx):
-            return precomputed_mask[b][h][q_idx][kv_idx]
-        return mask_mod
-
-    mask_4d = create_mask(
-        mod_fn=precomputed_mask_factory(padded_mask),
-        B=b_mask, H=h_mask,
-        Q_LEN=q_len_rounded, KV_LEN=kv_len_rounded,
-        device=causal_mask.device,
+    padded_mask = F.pad(
+        attention_mask_3d,
+        (0, kv_len_rounded - kv_len, 0, q_len_rounded - q_len),
+        value=False,
     )
 
+    def mask_mod(b, h, q_idx, kv_idx):
+        return padded_mask[b, q_idx, kv_idx]
+
     block_mask = create_block_mask(
-        mask_mod=precomputed_mask_factory(mask_4d),
-        B=b_mask, H=h_mask,
+        mask_mod=mask_mod,
+        B=b_mask, H=1,
         Q_LEN=q_len_rounded, KV_LEN=kv_len_rounded,
         BLOCK_SIZE=block_size,
-        device=causal_mask.device,
+        device=attention_mask_3d.device,
         _compile=False,
     )
     return block_mask
@@ -188,6 +176,7 @@ def flex_attention_with_block_mask(
     block_mask,
     seq_len: int,
     scaling=None,
+    compute_dtype=torch.float32,
 ):
     """
     Run flex_attention with a pre-built BlockMask (no create_mask allocation per call).
@@ -197,9 +186,9 @@ def flex_attention_with_block_mask(
     head_dim = query_states.shape[3]
     original_dtype = query_states.dtype
 
-    query_states = query_states.transpose(1, 2).to(torch.float32)
-    key_states = key_states.transpose(1, 2).to(torch.float32)
-    value_states = value_states.transpose(1, 2).to(torch.float32)
+    query_states = query_states.transpose(1, 2).to(compute_dtype)
+    key_states = key_states.transpose(1, 2).to(compute_dtype)
+    value_states = value_states.transpose(1, 2).to(compute_dtype)
 
     q_len_rounded = block_mask.shape[-2] if hasattr(block_mask, 'shape') else query_states.shape[2]
     kv_len_rounded = block_mask.shape[-1] if hasattr(block_mask, 'shape') else key_states.shape[2]

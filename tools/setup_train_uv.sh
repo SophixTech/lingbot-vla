@@ -1,23 +1,47 @@
 #!/usr/bin/env bash
-# Install the V2 training runtime into this checkout's .venv, using direct network access.
+# Install the V2 training runtime into this checkout's .venv.
 set -Eeuo pipefail
 trap 'echo "Installation failed at line ${LINENO}; fix the error and rerun this script." >&2' ERR
 
 REPO_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$REPO_ROOT"
-UV_EXE=${UV_EXE:-/root/.local/bin/uv}
+if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
+    echo "Run this CUDA training installer on the x86_64 Linux server." >&2
+    exit 1
+fi
+
+unset PYTHONPATH PYTHONHOME
+export PYTHONNOUSERSITE=1
 VENV_DIR="$REPO_ROOT/.venv"
 PYTHON_EXE="$VENV_DIR/bin/python"
-[[ -x "$PYTHON_EXE" ]] || { echo "Create .venv with Python 3.12 before running this script." >&2; exit 1; }
-"$PYTHON_EXE" -c 'import sys; assert sys.version_info[:2] == (3, 12)'
-
-unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy PYTHONPATH PYTHONHOME
-export NO_PROXY='*' no_proxy='*' PYTHONNOUSERSITE=1
-export GIT_CONFIG_COUNT=2
-export GIT_CONFIG_KEY_0=http.proxy GIT_CONFIG_VALUE_0=''
-export GIT_CONFIG_KEY_1=https.proxy GIT_CONFIG_VALUE_1=''
-export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda-12.8}
-export PATH="$VENV_DIR/bin:$CUDA_HOME/bin:$PATH"
+if [[ -z ${UV_EXE:-} ]]; then
+    UV_EXE=$(command -v uv || true)
+    if [[ -z "$UV_EXE" ]]; then
+        UV_EXE="$HOME/.local/bin/uv"
+        if [[ ! -x "$UV_EXE" ]]; then
+            installer=$(mktemp)
+            trap 'rm -f "$installer"' EXIT
+            curl --fail --location --silent --show-error --retry 3 https://astral.sh/uv/install.sh -o "$installer"
+            UV_INSTALL_DIR="$HOME/.local/bin" UV_NO_MODIFY_PATH=1 sh "$installer"
+        fi
+    fi
+fi
+if [[ ! -e "$VENV_DIR" ]]; then
+    "$UV_EXE" venv --python 3.12 "$VENV_DIR"
+fi
+if [[ ! -f "$VENV_DIR/pyvenv.cfg" || ! -x "$PYTHON_EXE" ]] ||
+   ! "$PYTHON_EXE" -c 'import sys; sys.exit(sys.version_info[:2] != (3, 12))'; then
+    echo "Existing .venv requires a working Python 3.12. Move it aside and rerun." >&2
+    exit 1
+fi
+if [[ -z ${CUDA_HOME:-} ]]; then
+    if [[ -x /usr/local/cuda-12.8/bin/nvcc ]]; then
+        export CUDA_HOME=/usr/local/cuda-12.8
+    elif command -v nvcc >/dev/null; then
+        export CUDA_HOME=$(dirname "$(dirname "$(readlink -f "$(command -v nvcc)")")")
+    fi
+fi
+export PATH="$VENV_DIR/bin:${CUDA_HOME:+$CUDA_HOME/bin:}$PATH"
 export UV_CACHE_DIR="$VENV_DIR/uv-cache"
 export UV_LINK_MODE=copy UV_HTTP_TIMEOUT=120 UV_HTTP_RETRIES=5
 export UV_CONCURRENT_DOWNLOADS=4 MAX_JOBS=${MAX_JOBS:-4}
@@ -85,7 +109,7 @@ else
 fi
 cat > "$VENV_DIR/INSTALL-NOTES.txt" <<'EOF'
 V2 training runtime, Python 3.12, installed only in this checkout's .venv.
-Network downloads use direct connections, with HTTP/SOCKS proxy variables cleared.
+Network downloads inherit the shell proxy settings.
 Large matching wheels may be copied from the old download cache; environments remain separate.
 
 Core recipe: requirements.txt, CUDA 12.8 Torch wheels.

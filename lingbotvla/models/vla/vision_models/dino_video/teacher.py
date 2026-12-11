@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 import torch
 from torch import nn
 
@@ -63,8 +65,13 @@ class DinoVideoTeacher(nn.Module):
 
         if self.attention_mode == "flex_block_causal":
             from .lumos_dinov3.models.navit_video_vision_transformer import _resolve_block
+            regional = os.environ.get("LINGBOT_COMPILE_VIDEO_BLOCKS") == "1"
             for blk in backbone.blocks:
-                _resolve_block(blk)._has_regional_compile = False
+                block = _resolve_block(blk)
+                block._has_regional_compile = regional
+                block._pack_frozen_rope = os.environ.get("LINGBOT_TEACHER_PACK_ROPE") == "1" and not regional
+                if regional:
+                    blk.compile(fullgraph=True, dynamic=False)
         self.backbone = backbone
         self.adapter = adapter
         self.info = info

@@ -1,0 +1,208 @@
+data:
+  cameras:
+  - camera_top
+  - camera_wrist_left
+  - camera_wrist_right
+  data_name: package_a2d
+  datasets_type: vla
+  episode_split_manifest: /Sophix/Project/lingbot-vla-v2/output/slip_v1_batch_comparison/relocated_split.json
+  img_size: 256
+  joints:
+  - arm.position: 14
+  - end.position: 14
+  - effector.position: 2
+  - waist.position: 4
+  - head.position: 2
+  - base.position: 3
+  - hand.position: 12
+  norm_stats_file: /Sophix/Project/lingbot-vla-v2/output/slip_v1_prepare/norm_stats.json
+  norm_type:
+  - arm.position: meanstd
+  - end.position: meanstd
+  - effector.position: meanstd
+  - waist.position: meanstd
+  - head.position: meanstd
+  - base.position: meanstd
+  - hand.position: meanstd
+  num_workers: 4
+  right_arm_loss_only: true
+  robot_config_root: configs/robot_configs
+  task_prompt: Grasp a soft package from the side, lift it off the platform, and place
+    it on the conveyor belt.
+  train_path: /data/datasets/zhiyuan-data/EXP-Slip/1124-huzhou/run-20261125-graypink-0611-168/0611-part01/dataset
+  train_paths:
+  - /data/datasets/zhiyuan-data/EXP-Slip/1124-huzhou/run-20261125-graypink-0611-168/0611-part01/dataset
+  - /data/datasets/zhiyuan-data/EXP-Slip/1124-huzhou/run-20261125-graypink-0611-168/0611-part02/dataset
+  - /data/datasets/zhiyuan-data/EXP-Slip/1124-huzhou/run-20261125-graypink-0611-168/0611-part03/dataset
+  - /data/datasets/zhiyuan-data/EXP-Slip/1124-huzhou/run-20261125-graypink-0611-168/0611-part04/dataset
+  - /data/datasets/zhiyuan-data/EXP-Slip/1124-huzhou/run-20261125-graypink-0612-134/0612-part01/dataset
+  - /data/datasets/zhiyuan-data/EXP-Slip/1124-huzhou/run-20261125-graypink-0612-134/0612-part02/dataset
+  - /data/datasets/zhiyuan-data/EXP-Slip/1124-huzhou/run-20261125-graypink-0612-134/0612-part03/dataset
+  - /data/datasets/zhiyuan-data/EXP-Slip/1126-huzhou/run-20261126-graypink-145/1126-part01/dataset
+  - /data/datasets/zhiyuan-data/EXP-Slip/1126-huzhou/run-20261126-graypink-145/1126-part02/dataset
+  - /data/datasets/zhiyuan-data/EXP-Slip/1126-huzhou/run-20261126-graypink-145/1126-part03/dataset
+  - /data/datasets/zhiyuan-data/EXP-Slip/1126-huzhou/run-20261126-graypink-145/1126-part04/dataset
+  - /data/datasets/zhiyuan-data/EXP-Slip/1127-huzhou/run-20261127-slip-V1-107/dataset
+  - /data/datasets/zhiyuan-data/EXP-Slip/1128-huzhou/run-20261128-slip-V1-26/dataset
+  - /data/datasets/zhiyuan-data/EXP-Slip/1130-huzhou/run-20261130-slip-V1-128/dataset
+  - /data/datasets/zhiyuan-data/EXP-Slip/1130-huzhou-zzcdev/run-20261201-slip-V1-1130-zzc-dev-128/1130-part01/dataset
+  - /data/datasets/zhiyuan-data/EXP-Slip/1130-huzhou-zzcdev/run-20261201-slip-V1-1130-zzc-dev-128/1130-part02/dataset
+  - /data/datasets/zhiyuan-data/EXP-Slip/1130-huzhou-zzcdev/run-20261201-slip-V1-1130-zzc-dev-128/1130-part03/dataset
+  use_future_image: true
+  video_decoder_cache_size: 32
+model:
+  adanorm_time: true
+  config_key: LingbotVLAV2Config
+  model_path: /data/MODEL/lingbot-vla-v2-6b
+  moe_implementation: fused
+  post_training: true
+  tokenizer_path: /data/MODEL/Qwen3-VL-4B-Instruct
+train:
+  action_dim: 55
+  align_params:
+    depth:
+      block_future_depth_to_action: false
+      detach_future_image_feats: true
+      dim_head: 32
+      dim_out: 1024
+      ff_mult: 1
+      input_size: 224
+      model_type: MoRGBD
+      moge_path: /data/MODEL/moge-2-vitb-normal/model.pt
+      morgbd_path: /data/MODEL/lingbot-vla-v2-6b/depth/model.pt
+      num_backbone_tokens: 256
+      num_heads: 4
+      num_layers: 1
+      token_size: 16
+      use_future_depth: true
+    depth_loss_weight: 0.004
+    future_depth_loss_weight: 0.004
+    llm:
+      dim_out: 2560
+      image_input_size: 224
+      image_token_size: 8
+    mode: query
+    num_task_tokens: 8
+    use_future_video: true
+    video:
+      attention_mode: flex_block_causal
+      block_suffix_to_future_video: false
+      ckpt_path: /data/MODEL/lingbot-vla-v2-6b/dino_video/teacher_step_10000.pth
+      cls_loss_type: mse
+      cls_loss_weight: 0.2
+      cls_pool: last
+      config_path: /data/MODEL/lingbot-vla-v2-6b/dino_video/config.yaml
+      cosine_loss_weight: 0.2
+      detach_image_feats: true
+      dim_head: 32
+      dim_out: 1024
+      effective_fps: 1.0
+      ff_mult: 1
+      future_video_loss_weight: 0.004
+      input_size: 256
+      log_max_samples: 32
+      log_scale: 16
+      mse_loss_weight: 1.0
+      n_blocks: 1
+      num_backbone_tokens: 256
+      num_future_frames: 1
+      num_heads: 4
+      num_layers: 1
+      share_future_depth_query: true
+      use_cls_loss: false
+      use_cosine_loss: true
+      use_current_patch_loss: true
+      use_current_shared_task_proj: true
+      use_mse_loss: true
+      use_patch_loss: true
+      use_shared_future_task_proj: true
+      use_smooth_l1_loss: false
+      use_warmup_frame: true
+    visual_steps: 5000
+  attention_implementation: flex_cached
+  bias_update_speed: 0
+  chunk_size: 50
+  ckpt_manager: dcp
+  data_parallel_mode: fsdp2
+  enable_fp32: true
+  enable_full_shard: true
+  enable_gradient_checkpointing: false
+  enable_resume: false
+  freeze_vision_encoder: false
+  freeze_vit: false
+  global_batch_size: 64
+  gradient_accumulation_steps: 1
+  loss_type: fm
+  lr: 5.0e-05
+  lr_decay_style: constant
+  max_action_dim: 55
+  max_state_dim: 55
+  max_steps: 200
+  micro_batch_size: 8
+  module_fsdp_enable: true
+  moe_monitor_interval: 1000
+  num_train_epochs: 29000
+  optimizer: muon
+  output_dir: output/slip_v1_b8_reshard_validation
+  precompute_grid_thw: true
+  rmpad: false
+  rmpad_with_pos_ids: false
+  routed_scaling_factor: 4.0
+  router_activation: sigmoid
+  router_z_loss_coeff: 1e-4
+  save_epochs: 0
+  save_steps: 200
+  sequence_wise_loss_coeff: 1e-3
+  sequence_wise_mode: per_sequence
+  token_moe_intermediate_size: 512
+  token_moe_layers:
+  - 0
+  - 1
+  - 2
+  - 3
+  - 4
+  - 5
+  - 6
+  - 7
+  - 8
+  - 9
+  - 10
+  - 11
+  - 12
+  - 13
+  - 14
+  - 15
+  - 16
+  - 17
+  - 18
+  - 19
+  - 20
+  - 21
+  - 22
+  - 23
+  - 24
+  - 25
+  - 26
+  - 27
+  - 28
+  - 29
+  - 30
+  - 31
+  - 32
+  - 33
+  - 34
+  - 35
+  token_num_experts: 32
+  token_shared_intermediate_size: 704
+  token_top_k: 4
+  tokenizer_max_length: 72
+  train_expert_only: false
+  train_state_proj: true
+  ulysses_parallel_size: 1
+  use_compile: true
+  use_moe: true
+  use_moe_expert_lr: true
+  use_shared_expert_gate: false
+  use_wandb: false
+  vlm_causal: true
+  vlm_fsdp: true

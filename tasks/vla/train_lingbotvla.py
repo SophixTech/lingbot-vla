@@ -2,6 +2,7 @@ import json
 import os
 import re
 import time
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from functools import partial
 from io import BytesIO
@@ -32,6 +33,7 @@ from lingbotvla.distributed.torch_parallelize import build_parallelize_model
 from lingbotvla.models import build_foundation_model, build_processor, save_model_assets, build_tokenizer
 from lingbotvla.optim import build_lr_scheduler, build_muon_optimizer, build_optimizer
 from lingbotvla.optim import build_flex_shard_dist_muon_optimizer
+from lingbotvla.utils.step_diagnostics import StepDiagnostics
 from lingbotvla.utils import helper
 from lingbotvla.utils.async_hf_checkpoint import AsyncHFCheckpointSaver
 from lingbotvla.utils.arguments import EvalArguments, DataArguments, ModelArguments, TrainingArguments, parse_args, save_args
@@ -118,6 +120,7 @@ def get_moe_param_groups(model: "torch.nn.Module", args_train) -> Optional[List[
 
 @dataclass
 class MyTrainingArguments(TrainingArguments):
+    save_final_checkpoint: bool = field(default=True, metadata={"help": "Save a final checkpoint at max_steps when not already saved; disable for performance-only experiments."})
     freeze_vit: bool = field(
         default=False,
         metadata={"help": "Whether or not to freeze the vit parameters."},
@@ -172,7 +175,7 @@ class MyTrainingArguments(TrainingArguments):
     )
     attention_implementation: str = field(
         default="flex",
-        metadata={"help": "Attention implementation: flex, flex_cached, or eager."},
+        metadata={"help": "Attention implementation: flex, flex_cached, flex_cached_bf16 (V2), or eager."},
     )
     my_tokenizer_max_length: int = field(
         default=72,
@@ -267,6 +270,9 @@ class MyTrainingArguments(TrainingArguments):
         default=False,
         metadata={"help": "Whether to use fp32 action and state."},
     )
+    vision_grid_cache: bool = False
+    vision_eager_interpolation: bool = False
+    dense_deepstack: bool = False
     precompute_grid_thw: bool = field(
         default=False,
         metadata={"help": "Whether to precompute and cache grid_thw-derived tensors (rotary_pos_emb, window_index, etc.) for fixed-resolution training."},
@@ -388,6 +394,7 @@ def main():
         moe_implementation=getattr(args.model, 'moe_implementation', None),
     )
     use_depth_align = True if args.train.align_params != {} else False
+    enable_depth_supervision = use_depth_align and args.train.align_params.get('enable_depth_supervision', True)
     use_future_depth = args.train.align_params.get('depth', {}).get('use_future_depth', False)
     use_future_video = use_depth_align and args.train.align_params.get('use_future_video', False)
     depth_model_type = None
@@ -407,16 +414,19 @@ def main():
             ),
         )
     if use_depth_align:
-        depth_model_type = args.train.align_params['depth']['model_type']
-        if depth_model_type != 'MoRGBD':
-            raise ValueError(f"Only MoRGBD depth distillation is supported, got {depth_model_type!r}.")
-        depth_loss_weight = args.train.align_params.get("depth_loss_weight", 1.0)
-        future_depth_loss_weight = args.train.align_params.get("future_depth_loss_weight", 1.0)
-        print('====Loading Depth Model====')
-        moge_model, morgbd_model = build_depth_model(args.train.align_params)
-        if args.train.use_compile:
-            moge_model = torch.compile(moge_model)
-            morgbd_model = torch.compile(morgbd_model)
+        if enable_depth_supervision:
+            depth_model_type = args.train.align_params['depth']['model_type']
+            if depth_model_type != 'MoRGBD':
+                raise ValueError(f"Only MoRGBD depth distillation is supported, got {depth_model_type!r}.")
+            depth_loss_weight = args.train.align_params.get("depth_loss_weight", 1.0)
+            future_depth_loss_weight = args.train.align_params.get("future_depth_loss_weight", 1.0)
+            print('====Loading Depth Model====')
+            moge_model, morgbd_model = build_depth_model(args.train.align_params)
+            if args.train.use_compile:
+                moge_model = torch.compile(moge_model)
+                morgbd_model = torch.compile(morgbd_model)
+        else:
+            logger.info_rank0('Depth supervision disabled: skip depth teacher loading and target generation; keep video alignment.')
         if 'visual_dir' not in args.train.align_params or not args.train.align_params['visual_dir']:
             args.train.align_params['visual_dir'] = os.path.join(args.train.output_dir, 'images')
         os.makedirs(args.train.align_params['visual_dir'], exist_ok=True)
@@ -437,7 +447,15 @@ def main():
 
     data_collate_fn = []
     if args.data.datasets_type == 'vla':
-        data_collate_fn.append(VLADataCollatorWithPacking())
+        # Explicit opt-in: V2 masks prefix padding, and determines query spans
+        # from the actual prefix length. Other models retain their old layout.
+        trim_language_padding = (
+            os.environ.get("LINGBOT_TRIM_LANGUAGE_PADDING") == "1"
+            and type(model).__name__ == "LingbotVlaV2Policy"
+        )
+        if trim_language_padding:
+            logger.info_rank0("Trim all-padding language tail columns in the VLA collator")
+        data_collate_fn.append(VLADataCollatorWithPacking(trim_language_padding=trim_language_padding))
     else:
         if args.train.rmpad_with_pos_ids:
             data_collate_fn.append(OmniDataCollatorWithPacking()) # TODO 8.21
@@ -497,6 +515,19 @@ def main():
         vlm_fsdp=args.train.vlm_fsdp,
         use_future_image=args.data.use_future_image,
     )
+    # Retain the actual FSDP2 root before torch.compile wraps it. Its recursive
+    # switch controls the child FSDP groups as well as the root group.
+    accumulation_fsdp_model = None
+    defer_sync = os.environ.get("LINGBOT_FSDP_ACCUMULATE_NO_SYNC") == "1"
+    keep_weights = os.environ.get("LINGBOT_FSDP_ACCUMULATE_KEEP_WEIGHTS") == "1"
+    if defer_sync or keep_weights:
+        from torch.distributed._composable.fsdp import FSDPModule
+        state = get_parallel_state()
+        if (args.train.data_parallel_mode != "fsdp2" or not state.fsdp_enabled
+                or state.ep_enabled or not isinstance(model, FSDPModule)):
+            raise ValueError("FSDP accumulation controls require an FSDP2 data-parallel model without EP")
+        accumulation_fsdp_model = model
+        logger.info_rank0(f"FSDP2 non-final backward: defer_sync={defer_sync}, keep_weights={keep_weights}")
     logger.info_rank0(model)
     if args.train.use_compile:
         model = torch.compile(model)
@@ -707,6 +738,14 @@ def main():
     # create the path in advance to save loss log
     if args.train.global_rank == 0:
         os.makedirs(args.train.save_checkpoint_path, exist_ok=True)
+    logger.info_rank0(
+        f"Action supervision: right_arm_loss_only={args.data.right_arm_loss_only}; "
+        "episode padding excluded from action loss; full normalization and state inputs retained."
+    )
+    step_diag = StepDiagnostics(args.train.output_dir, args.train.global_rank)
+    endpoint_probe_dir = os.environ.get("VLA_ENDPOINT_PROBE_DIR")
+    endpoint_probe_pending = bool(endpoint_probe_dir)
+    fixed_probe_pending = os.environ.get("VLA_FIXED_PROBE") == "1"
     reached_max_steps = False
     max_steps_driven = (
         args.train.max_steps is not None
@@ -719,10 +758,17 @@ def main():
             initial=global_step,
             disable=args.train.local_rank != 0,
         )
+    sampler_epoch_offset = 0
+    sampler_epoch = os.environ.get("LINGBOT_RESUME_SAMPLER_EPOCH")
+    if sampler_epoch is not None:
+        if not candidates or not loaded or args.train.resume_dataloader_state or int(sampler_epoch) < 0:
+            raise ValueError("Explicit resume sampler epoch requires a restored model and fresh loader")
+        sampler_epoch_offset = int(sampler_epoch) - start_epoch
+        logger.info_rank0(f"Resuming sampler at epoch {sampler_epoch} with seed {args.train.seed}")
     for epoch in range(start_epoch, args.train.num_train_epochs):
         current_epoch_for_eval = epoch + 1
         if hasattr(train_dataloader, "set_epoch"):
-            train_dataloader.set_epoch(epoch)
+            train_dataloader.set_epoch(epoch + sampler_epoch_offset)
 
         if not max_steps_driven:
             data_loader_tqdm = trange(
@@ -736,16 +782,21 @@ def main():
         for epoch_step in range(start_step, args.train.train_steps):
             current_epoch_step_for_eval = epoch_step + 1
             global_step += 1
+            if step_diag.file is not None:
+                step_diag.begin(global_step)
             try:
                 micro_batches: List[Dict[str, Any]] = next(data_iterator)
             except StopIteration:
                 logger.info(f"epoch:{epoch} Dataloader finished with drop_last {args.data.drop_last}")
                 break
 
+            if step_diag.file is not None:
+                step_diag.mark("data_wait")
             if global_step == 1:
                 helper.print_example(example=micro_batches[0], rank=args.train.local_rank)
 
             total_loss, total_vla_loss, total_depth_loss, total_future_depth_loss, total_future_video_loss, total_seq_wise_loss, total_router_z_loss = 0, 0, 0, 0, 0, 0, 0
+            pending_loss_metrics = []
             depth_targets, depth_preds = None, None
             future_depth_targets, future_depth_preds = None, None
             future_video_targets, future_video_preds = None, None
@@ -756,27 +807,47 @@ def main():
             ignore_batch_num = 0
             torch.cuda.synchronize()
             start_time = time.time()
-            for micro_batch in micro_batches:
+            if step_diag.file is not None:
+                step_diag.mark("pre_step_sync_and_setup")
+            for micro_index, micro_batch in enumerate(micro_batches):
+                probe_record = None
+                if fixed_probe_pending:
+                    from lingbotvla.utils.fixed_probe import fingerprint
+                    probe_record = {"step": global_step, "rank": args.train.global_rank,
+                                    "micro_index": 0, "input": fingerprint(micro_batch),
+                                    "scope": "first actual warmup microbatch; not a fixed endpoint evaluation"}
+                    fixed_probe_pending = False
                 future_video_targets = None
                 future_video_current_preds = None
                 future_video_cls_targets = None
                 future_video_current_dino = None
                 dataset_names = micro_batch.pop('rep_id', None)
                 environ_meter.add(micro_batch)
+                all_prefix_tokens_valid = None
+                if args.train.attention_implementation == "flash_dual_dense_bf16":
+                    # Only camera and language tokens can be masked in this V2
+                    # prefix. Reading their CPU masks avoids synchronizing CUDA.
+                    cameras = micro_batch["img_masks"]
+                    language = micro_batch["lang_masks"]
+                    if cameras.device.type == "cpu" and language.device.type == "cpu":
+                        all_prefix_tokens_valid = bool(cameras.all() and language.all())
                 micro_batch = {
                     k: v.cuda(non_blocking=True) if isinstance(v, torch.Tensor) else v for k, v in micro_batch.items()
                 }
                 future_video_effective_fps = micro_batch.pop('future_video_effective_fps', None)
+                if step_diag.file is not None:
+                    step_diag.mark("batch_setup_h2d_enqueue")
                 depth_forward_time = 0
                 if use_depth_align:
                     with torch.no_grad():
                         depth_start_time = time.time()
                         pil_images = micro_batch.pop('pil_images', None)
                         future_pil_images = micro_batch.pop('future_pil_images', None) if (use_future_depth or use_future_video) else None
-                        with torch.autocast("cuda", dtype=torch.bfloat16):
-                            depth_targets, cls_token = get_depth_target(depth_model_type, (moge_model, morgbd_model), pil_images)
-                            if use_future_depth:
-                                future_depth_targets, future_cls_token = get_depth_target(depth_model_type, (moge_model, morgbd_model), future_pil_images)
+                        if enable_depth_supervision:
+                            with torch.autocast("cuda", dtype=torch.bfloat16):
+                                depth_targets, cls_token = get_depth_target(depth_model_type, (moge_model, morgbd_model), pil_images)
+                                if use_future_depth:
+                                    future_depth_targets, future_cls_token = get_depth_target(depth_model_type, (moge_model, morgbd_model), future_pil_images)
                         if use_future_video:
                             with torch.autocast("cuda", dtype=torch.bfloat16):
                                 future_video_target_bundle = get_video_target(
@@ -798,6 +869,30 @@ def main():
                             future_video_target_rgb = future_pil_images
                         depth_forward_time = time.time() - depth_start_time
 
+                if step_diag.file is not None:
+                    step_diag.mark("teacher_forward_host")
+                if probe_record is not None:
+                    if endpoint_probe_dir and os.environ.get("LINGBOT_COMPARE_VIDEO_TARGETS") == "1":
+                        from lingbotvla.utils.endpoint_probe import compare_video_targets
+                        probe_record["teacher_comparison"] = compare_video_targets(
+                            endpoint_probe_dir, args.train.global_rank, future_video_targets, future_video_current_dino
+                        )
+                    probe_record["model_input"] = fingerprint(micro_batch)
+                    probe_record["video_targets"] = fingerprint(future_video_targets)
+                    probe_record["cpu_rng_before_forward"] = fingerprint(torch.get_rng_state())
+                    probe_record["cuda_rng_before_forward"] = fingerprint(torch.cuda.get_rng_state())
+                if endpoint_probe_pending:
+                    from lingbotvla.utils.endpoint_probe import capture
+                    capture(endpoint_probe_dir, args.train.global_rank, {
+                        **micro_batch, "depth_targets": depth_targets,
+                        "future_depth_targets": future_depth_targets,
+                        "future_video_targets": future_video_targets,
+                        "future_video_cls_targets": future_video_cls_targets,
+                        "future_video_current_patch": future_video_current_dino,
+                    })
+                    endpoint_probe_pending = False
+                if all_prefix_tokens_valid is not None:
+                    micro_batch["all_prefix_tokens_valid"] = all_prefix_tokens_valid
                 with model_fwd_context:
                     model_outputs = model(
                         **micro_batch,
@@ -827,6 +922,20 @@ def main():
                     else:
                         raise ValueError(f"Unexpected model output length: {len(model_outputs)}")
 
+                    if probe_record is not None:
+                        from lingbotvla.utils.fixed_probe import describe, write
+                        probe_record["outputs"] = {
+                            "total_loss": describe(loss), "action_loss": describe(vla_loss),
+                            "video_loss": describe(future_video_loss),
+                            "per_sample_action_loss": describe(loss_log.get("batch_mean_losses")),
+                            "video_prediction": describe(future_video_preds),
+                        }
+                        probe_record["limitations"] = (
+                            "Action predictions and sampled noise/time are internal to compiled model; "
+                            "RNG hash identifies pre-forward state but does not prove identical draws. "
+                            "Video loss is the supervised configured objective."
+                        )
+                        write(args.train.output_dir, args.train.global_rank, probe_record)
                     loss = loss / len(micro_batches)
                     vla_loss = vla_loss / len(micro_batches)
                     depth_loss = depth_loss / len(micro_batches)
@@ -836,21 +945,27 @@ def main():
                     router_z_loss = loss_log.get("router_z_loss", loss_log.get("moe_zloss/weighted", 0))
                     avg_lang_length = micro_batch['lang_masks'].sum(dim=-1).float().mean()
 
-                with model_bwd_context:
+                if step_diag.file is not None:
+                    step_diag.mark("model_forward_host")
+                sync_context = nullcontext()
+                if accumulation_fsdp_model is not None:
+                    from lingbotvla.distributed.fsdp2.accumulation import gradient_sync_for_microbatch
+                    sync_context = gradient_sync_for_microbatch(
+                        accumulation_fsdp_model, micro_index == len(micro_batches) - 1,
+                        defer_sync=defer_sync, keep_weights=keep_weights,
+                    )
+                with model_bwd_context, sync_context:
                     loss.backward()
 
-                total_loss += loss.item()
-                total_vla_loss += vla_loss.item()
-                if not (isinstance(depth_loss, int) or isinstance(depth_loss, float)):
-                    total_depth_loss += depth_loss.item()
-                if not (isinstance(future_depth_loss, int) or isinstance(future_depth_loss, float)):
-                    total_future_depth_loss += future_depth_loss.item()
-                if not (isinstance(future_video_loss, int) or isinstance(future_video_loss, float)):
-                    total_future_video_loss += future_video_loss.item()
-                if not (isinstance(seq_wise_loss, int) or isinstance(seq_wise_loss, float)):
-                    total_seq_wise_loss += seq_wise_loss.item()
-                if not (isinstance(router_z_loss, int) or isinstance(router_z_loss, float)):
-                    total_router_z_loss += router_z_loss.item() / len(micro_batches)
+                if step_diag.file is not None:
+                    step_diag.mark("backward_host")
+                # Keep logging scalars on device until the optimizer work has been
+                # enqueued. Detach so retaining them cannot keep autograd graphs alive.
+                pending_loss_metrics.append(tuple(
+                    value.detach() if torch.is_tensor(value) else value
+                    for value in (loss, vla_loss, depth_loss, future_depth_loss,
+                                  future_video_loss, seq_wise_loss, router_z_loss)
+                ))
                 del micro_batch
             # --- TEMP gate-gradient probe (GATE_GRAD_PROBE=1): dump router gate grad
             # magnitude vs routed-expert grad, plus per-expert symmetry, pre-clip. ---
@@ -894,21 +1009,56 @@ def main():
             elif hasattr(model, '_ep_param_set'):
                 from lingbotvla.distributed.fsdp2.clip_grad_norm import ep_fsdp2_clip_grad_norm
                 grad_norm = ep_fsdp2_clip_grad_norm(model, max_grad_norm)
+            elif os.environ.get("LINGBOT_LOCAL_SHARD_CLIP") == "1":
+                from lingbotvla.distributed.fsdp2.local_clip import clip_shards
+                grad_norm = clip_shards(model, max_grad_norm)
             else:
                 grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm, foreach=True)
 
+            if step_diag.file is not None:
+                step_diag.mark("grad_clip_host")
             optimizer.step()
+            if step_diag.file is not None:
+                step_diag.mark("optimizer_step_host")
             lr_scheduler.step()
+            if step_diag.file is not None:
+                step_diag.mark("lr_scheduler_host")
             optimizer.zero_grad()
+            if step_diag.file is not None:
+                step_diag.mark("zero_grad_host")
+            # Preserve the original per-microbatch Python scalar accumulation
+            # and router division order for logging, after GPU work is queued.
+            for (loss, vla_loss, depth_loss, future_depth_loss, future_video_loss,
+                 seq_wise_loss, router_z_loss) in pending_loss_metrics:
+                total_loss += loss.item()
+                total_vla_loss += vla_loss.item()
+                if not isinstance(depth_loss, (int, float)):
+                    total_depth_loss += depth_loss.item()
+                if not isinstance(future_depth_loss, (int, float)):
+                    total_future_depth_loss += future_depth_loss.item()
+                if not isinstance(future_video_loss, (int, float)):
+                    total_future_video_loss += future_video_loss.item()
+                if not isinstance(seq_wise_loss, (int, float)):
+                    total_seq_wise_loss += seq_wise_loss.item()
+                if not isinstance(router_z_loss, (int, float)):
+                    total_router_z_loss += router_z_loss.item() / len(micro_batches)
+            if step_diag.file is not None:
+                step_diag.mark("loss_materialization")
             if hasattr(grad_norm, "full_tensor"):
                 grad_norm = grad_norm.full_tensor().item()
 
+            if step_diag.file is not None:
+                step_diag.mark("grad_norm_materialization_host")
             # collect mean loss across data parallel group
             total_loss, total_vla_loss, total_depth_loss, total_future_depth_loss, total_future_video_loss, total_seq_wise_loss, total_router_z_loss, avg_lang_length, grad_norm = all_reduce((total_loss, total_vla_loss, total_depth_loss, total_future_depth_loss, total_future_video_loss, total_seq_wise_loss, total_router_z_loss, avg_lang_length, grad_norm), group=get_parallel_state().fsdp_group)
+            if step_diag.file is not None:
+                step_diag.mark("loss_all_reduce_host")
             total_depth_loss = total_depth_loss / depth_loss_weight
             total_future_depth_loss = total_future_depth_loss / future_depth_loss_weight
             total_future_video_loss = total_future_video_loss / future_video_loss_weight
             torch.cuda.synchronize()
+            if step_diag.file is not None:
+                step_diag.mark("final_cuda_sync_host")
             delta_time = time.time() - start_time
             all_lrs = lr_scheduler.get_last_lr()
             if args.train.use_moe_expert_lr and len(all_lrs) > 1:
@@ -1054,9 +1204,12 @@ def main():
                     profiler.step()
                     if global_step == args.train.profile_end_step:
                         profiler.stop()
-                        helper.upload_trace(
-                            args.train.wandb_project, args.train.wandb_name, args.train.profile_trace_dir
-                        )
+                        # Local trace export is sufficient when no uploader is provided.
+                        trace_uploader = getattr(helper, "upload_trace", None)
+                        if args.train.use_wandb and callable(trace_uploader):
+                            trace_uploader(
+                                args.train.wandb_project, args.train.wandb_name, args.train.profile_trace_dir
+                            )
 
                 # loss.jsonl disabled to avoid NFS write blocking rank 0
                 # loss_record = {
@@ -1129,6 +1282,9 @@ def main():
                     current_epoch_step_for_eval,
                 )
 
+            if step_diag.file is not None:
+                step_diag.end(delta_time)
+
             if args.train.max_steps is not None and global_step >= args.train.max_steps:
                 logger.info_rank0(f"Reached max_steps={args.train.max_steps}, stopping training.")
                 reached_max_steps = True
@@ -1138,11 +1294,12 @@ def main():
             data_loader_tqdm.close()
         if args.train.global_rank == 0:
             writer.flush()
+        step_diag.flush()
         start_step = 0
         helper.print_device_mem_info(f"VRAM usage after epoch {epoch + 1}")
         if reached_max_steps:
             already_saved = args.train.save_steps and global_step % args.train.save_steps == 0
-            if not already_saved:
+            if not already_saved and args.train.save_final_checkpoint:
                 helper.empty_cache()
                 save_checkpoint_path = os.path.join(args.train.save_checkpoint_path, f"global_step_{global_step}")
                 state = {
@@ -1199,9 +1356,16 @@ def main():
     if args.train.global_rank == 0:
         writer.close()
     torch.cuda.synchronize()
-    # release memory
+    # Captured collectives keep the NCCL communicator live until graph reset.
+    for inner in getattr(optimizer, "optimizers", (optimizer,)):
+        graph = getattr(inner, "cuda_update_graph", None)
+        if graph is not None:
+            graph.close()
     del optimizer, lr_scheduler
     helper.empty_cache()
+    if endpoint_probe_dir:
+        from lingbotvla.utils.endpoint_probe import evaluate
+        evaluate(endpoint_probe_dir, args.train.global_rank, args.train.output_dir, model, global_step)
     # Ensure the last checkpoint has an HF conversion scheduled, then wait for async work.
     if save_checkpoint_path is not None:
         save_hf_checkpoint_best_effort(

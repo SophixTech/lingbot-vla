@@ -42,10 +42,10 @@ def _resolve_intermediate_indices(return_intermediate, depth: int) -> Optional[L
 class PackedOutput:
     """Output of NaviTVideoViT.forward_features_packed."""
 
-    cls_tokens: Tensor  # (total_crops, D) — one CLS per crop (mean over T)
-    patch_tokens: Tensor  # (total_patches, D) — all patches flat
-    patch_cu_seqlens: Tensor  # (total_crops + 1,) — patch boundaries
-    storage_tokens: Tensor  # (total_storage, D) — register tokens flat
+    cls_tokens: Optional[Tensor]  # (total_crops, D) — one CLS per crop (mean over T)
+    patch_tokens: Optional[Tensor]  # (total_patches, D) — all patches flat
+    patch_cu_seqlens: Optional[Tensor]  # (total_crops + 1,) — patch boundaries
+    storage_tokens: Optional[Tensor]  # (total_storage, D) — register tokens flat
     n_patches_per_crop: List[int]  # per-crop patch count
     intermediate_tokens: Optional[List[Tensor]] = None
     intermediate_indices: Optional[List[int]] = None
@@ -185,6 +185,7 @@ class NaviTVideoViT(UnifiedVideoViT):
         mask_groups: Optional[List[Optional[Tensor]]] = None,
         fps_groups: Optional[List[Optional[Tensor]]] = None,
         return_intermediate: Optional[int | Sequence[int]] = None,
+        intermediate_only: bool = False,
     ) -> PackedOutput:
         """Pack crop groups into one sequence and run the transformer."""
         if mask_groups is None:
@@ -254,6 +255,23 @@ class NaviTVideoViT(UnifiedVideoViT):
             packed = blk(packed)
             if intermediate_tokens is not None and i in intermediate_index_set:
                 intermediate_tokens.append(packed)
+
+        # The evaluation adapter consumes intermediate tokens only. Avoid unpacking
+        # every crop into a second, unused set of patch and CLS tensors.
+        if intermediate_only:
+            if intermediate_indices is None:
+                raise ValueError("intermediate_only requires return_intermediate")
+            return PackedOutput(
+                cls_tokens=None,
+                patch_tokens=None,
+                patch_cu_seqlens=None,
+                storage_tokens=None,
+                n_patches_per_crop=n_patches_per_crop,
+                intermediate_tokens=intermediate_tokens,
+                intermediate_indices=intermediate_indices,
+                shapes=list(shapes),
+                crops_per_shape=list(crops_per_shape),
+            )
 
         total_crops = len(n_patches_per_crop)
         D = packed.shape[-1]

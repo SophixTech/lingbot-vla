@@ -6,7 +6,7 @@ states:
             end: 6
         - observation.state:
             start: 7
-            end: 13
+            end: 13明天汇报的同学麻烦发一下汇报题目[玫瑰]
 
   - observation.state.effector.position: 
       origin_keys:

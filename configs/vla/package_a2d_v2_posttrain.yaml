@@ -10,6 +10,8 @@ model:
 data:
   datasets_type: vla
   data_name: package_a2d
+  # Loss only: keep full inputs, normalization and inference output dimensions.
+  right_arm_loss_only: true
   train_path: /inspire/ssd/project/multibodyrobot/zhuyuhuan-CZXS25150019/lemon/DATA/marked_9_1_0922/train
   robot_config_root: configs/robot_configs
   joints:
@@ -39,9 +41,8 @@ data:
   use_future_image: true
   # Shared task override for training and inference.
   task_prompt: >-
-    Take out the top soft package from the box. If the label initially faces up,
-    place the package directly on the conveyor belt; if label initially faces down,
-    flip the package so the label faces up before placing it on the conveyor belt.
+    Grasp a soft package from the side, lift it off the platform,
+    and place it on the conveyor belt.
 
 train:
   output_dir: output/package_a2d_v2_full

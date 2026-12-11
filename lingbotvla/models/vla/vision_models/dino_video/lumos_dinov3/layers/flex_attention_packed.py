@@ -69,7 +69,7 @@ def flex_attention_block_causal(
     H, D = q.shape[1], q.shape[2]
     flex_fn = _flex_attention_eager if has_regional_compile else _flex_attention_compiled
 
-    flex_kernel_options = None if not has_regional_compile else {"BACKEND": "FLASH"}
+    flex_kernel_options = ({"BACKEND": "FLASH"} if has_regional_compile and torch.cuda.get_device_capability(q.device)[0] >= 9 else None)
 
     group_token_counts = []
     for (T, Hp, Wp), n_crops in zip(shapes, crops_per_shape):

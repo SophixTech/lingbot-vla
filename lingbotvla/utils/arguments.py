@@ -160,6 +160,16 @@ class DataArguments:
     train_path: str = field(
         metadata={"help": "Path of the training data. Use comma to separate multiple datasets."},
     )
+    right_arm_loss_only: bool = field(
+        default=False,
+        metadata={"help": "package_a2d: supervise only right arm and right gripper; retain full state/action layout and normalization."},
+    )
+    episode_split_manifest: Optional[str] = field(default=None)
+    episode_split: str = field(default="train")
+    train_paths: Optional[List[str]] = field(
+        default=None,
+        metadata={"help": "Local LeRobot roots sharing one robot mapping and normalization; overrides train_path."},
+    )
     train_size: int = field(
         default=10_000_000,
         metadata={"help": "Number of tokens for training to compute training steps for dynamic batch dataloader."},
@@ -939,21 +949,22 @@ def parse_args(rootclass: T) -> T:
             parser.add_argument(f"--{base}.{attr.name}", **parser_kwargs)
 
     cmd_args = sys.argv[1:]
-    cmd_args_string = "=".join(cmd_args)  # use `=` to mark the end of arg name
+    # Match option tokens, not substrings inside unrelated argument values.
+    cli_options = {arg.split("=", 1)[0] for arg in cmd_args if arg.startswith("--")}
     input_data = {}
-    if cmd_args[0].endswith(".yaml") or cmd_args[0].endswith(".yml"):
+    if cmd_args and cmd_args[0].endswith((".yaml", ".yml")):
         input_path = cmd_args.pop(0)
         with open(os.path.abspath(input_path), encoding="utf-8") as f:
             input_data: Dict[str, Dict[str, Any]] = yaml.safe_load(f)
 
-    elif cmd_args[0].endswith(".json"):
+    elif cmd_args and cmd_args[0].endswith(".json"):
         input_path = cmd_args.pop(0)
         with open(os.path.abspath(input_path), encoding="utf-8") as f:
             input_data: Dict[str, Dict[str, Any]] = json.load(f)
     
     for base, arg_dict in input_data.items():
         for arg_name, arg_value in arg_dict.items():
-            if f"--{base}.{arg_name}=" not in cmd_args_string:  # lower priority
+            if f"--{base}.{arg_name}" not in cli_options:  # lower priority
                 # Skip list fields with None values to use default
                 if f"{base}.{arg_name}" in list_fields and arg_value is None:
                     continue

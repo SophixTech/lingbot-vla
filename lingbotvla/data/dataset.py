@@ -14,12 +14,13 @@
 
 
 import os
+import copy
 from typing import Callable, Dict, List, Literal, Optional
 
 import torch
 from datasets import load_dataset
 from datasets.distributed import split_dataset_by_node
-from torch.utils.data import Dataset, IterableDataset
+from torch.utils.data import Dataset, IterableDataset, ConcatDataset
 from torchvision.transforms.v2 import Resize
 from transformers import AutoTokenizer, AutoImageProcessor
 try:
@@ -80,6 +81,44 @@ def build_vla_dataset(
     use_depth_align = False,
 ) -> "Dataset":
     if model_config is None: assert processor is None, "processor and model_config can only be None when computing norm"
+    if getattr(dataset_config, "train_paths", None) is not None:
+        from .vla_data.train_paths import resolve_train_paths, validate_dataset_interfaces
+        if dataset_config.data_name == "multi":
+            raise ValueError("train_paths uses one robot data_name, not the legacy multi manifest mode")
+        paths = resolve_train_paths(dataset_config)
+        validate_dataset_interfaces(paths)
+        children = []
+        for path in paths:
+            child_config = copy.deepcopy(dataset_config)
+            child_config.train_paths = None
+            child_config.train_path = path
+            child = build_vla_dataset(
+                child_config, model_config, config, processor,
+                do_nomalize=do_nomalize, return_item=return_item,
+                disabled_image_features=disabled_image_features,
+                use_depth_align=use_depth_align,
+            )
+            manifest_path = getattr(dataset_config, "episode_split_manifest", None)
+            if manifest_path:
+                import json
+                from torch.utils.data import Subset
+                with open(manifest_path) as f:
+                    split = json.load(f)
+                allowed = set(split["datasets"][path][dataset_config.episode_split])
+                episode_ids = child.dataset.hf_dataset["episode_index"]
+                indices = [i for i, ep in enumerate(episode_ids) if int(ep) in allowed]
+                child = Subset(child, indices)
+            if not len(child):
+                raise ValueError(f"{path}: empty training dataset")
+            children.append(child)
+        dataset = children[0] if len(children) == 1 else ConcatDataset(children)
+        total = sum(map(len, children))
+        dataset.training_sources = [
+            {"path": path, "frames": len(child), "fraction": len(child) / total}
+            for path, child in zip(paths, children)
+        ]
+        logger.info("VLA training sources: %s", dataset.training_sources)
+        return dataset
     data_name = dataset_config.data_name
     repo_id = dataset_config.train_path
     robot_config_root = dataset_config.robot_config_root

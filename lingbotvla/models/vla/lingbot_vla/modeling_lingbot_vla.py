@@ -661,7 +661,7 @@ class LingbotVlaPolicy(PreTrainedModel):
         return self.parameters()
 
     def forward(
-        self, images, img_masks, state, lang_tokens, lang_masks, actions, joint_mask=None, action_is_pad=None, noise=None, time=None, vlm_causal=False, depth_targets=None, precompute_grid_thw=False, future_depth_targets=None, **kwargs
+        self, images, img_masks, state, lang_tokens, lang_masks, actions, joint_mask=None, action_is_pad=None, noise=None, time=None, vlm_causal=False, depth_targets=None, precompute_grid_thw=False, future_depth_targets=None, action_loss_mask=None, **kwargs
     ) -> tuple[Tensor, dict[str, Tensor]]:
         loss_dict = {}
         # Keep state and actions in fp32 for action learning precision
@@ -672,19 +672,31 @@ class LingbotVlaPolicy(PreTrainedModel):
             images, img_masks, lang_tokens, lang_masks, state, actions, noise, time, vlm_causal, self.config.loss_type, depth_targets, precompute_grid_thw=precompute_grid_thw, future_depth_targets=future_depth_targets,
         )
 
-        if joint_mask is not None:
-            if 'repeat' in self.config.loss_type:
-                joint_mask = joint_mask.repeat(2,1)
-            mask_expanded = joint_mask.unsqueeze(1).expand(-1, losses.size(1), -1) # (B, T, D)
-            masked_losses = losses * mask_expanded
-
-            valid_counts = mask_expanded.sum(dim=(1, 2)).clamp(min=1)
-            batch_mean_losses = masked_losses.sum(dim=(1, 2)) / valid_counts
-            loss_vla = masked_losses.sum() / mask_expanded.sum().clamp(min=1)
-        else:
+        # Structural validity, episode padding and supervision selection are independent.
+        if joint_mask is None:
             losses = losses[:, :, :self.config.action_dim]
-            batch_mean_losses = losses.mean(dim=(1, 2))
-            loss_vla = losses.mean()
+        valid = torch.ones_like(losses, dtype=torch.bool)
+        for name, mask in (("joint_mask", joint_mask),
+                           ("action_is_pad", action_is_pad),
+                           ("action_loss_mask", action_loss_mask)):
+            if mask is None:
+                continue
+            if "repeat" in self.config.loss_type and mask.shape[0] * 2 == losses.shape[0]:
+                mask = mask.repeat(2, *([1] * (mask.ndim - 1)))
+            mask = mask.to(device=losses.device, dtype=torch.bool)
+            if name == "action_is_pad":
+                if mask.shape != losses.shape[:2]:
+                    raise ValueError("action_is_pad must have shape [B, T]")
+                mask = ~mask.unsqueeze(-1)
+            elif mask.ndim == 2 and mask.shape == (losses.shape[0], losses.shape[2]):
+                mask = mask.unsqueeze(1)
+            elif name != "joint_mask" or mask.shape != losses.shape:
+                raise ValueError(f"{name} must have shape [B, D] (joint_mask also accepts [B, T, D])")
+            valid = valid & mask
+        masked_losses = losses.masked_fill(~valid, 0)
+        valid_counts = valid.sum(dim=(1, 2)).clamp(min=1)
+        batch_mean_losses = masked_losses.sum(dim=(1, 2)) / valid_counts
+        loss_vla = masked_losses.sum() / valid.sum().clamp(min=1)
 
         loss_dict["batch_mean_losses"] = batch_mean_losses.detach()
 

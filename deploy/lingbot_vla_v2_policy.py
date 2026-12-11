@@ -368,7 +368,9 @@ class LingbotVLAv2Server:
             assert image_feature in observation
             assert len(observation[image_feature].shape)==3 and observation[image_feature].shape[-1] == 3
             image = torch.as_tensor(observation[image_feature]).permute(2, 0, 1).contiguous()
-            image = image.to(dtype=torch.float32)
+            # Match training's uint8 interpolation and rounding for decoded RGB frames.
+            if image.dtype != torch.uint8:
+                image = image.float()
             observation[image_feature] = resize(image)
 
     def _unapply_batched_actions(self, transformed_observations, actions):

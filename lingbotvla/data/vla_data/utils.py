@@ -79,15 +79,21 @@ class FeatureTransform:
         image_augment=False,
         use_future_image=False,):
 
+        if getattr(data_config, 'right_arm_loss_only', False) and data_config.data_name != 'package_a2d':
+            raise ValueError('right_arm_loss_only requires the package_a2d robot layout')
+
         assert os.path.exists(robot_config_path), f"{robot_config_path} does not exist."
         with open(robot_config_path, 'r') as f:
             robot_config = yaml.safe_load(f)
         f.close()
 
+        # An explicit transform override wins, followed by the merged training
+        # arguments (CLI > recipe YAML), then the robot's legacy default.
+        robot_norm_stats = robot_config.pop('norm_stats', None)
         if norm_stats_path is None:
-            norm_stats_path = robot_config.pop('norm_stats')
-        else:
-            robot_config.pop('norm_stats')
+            norm_stats_path = getattr(data_config, 'norm_stats_file', None)
+        if norm_stats_path is None:
+            norm_stats_path = robot_norm_stats
 
         
         self.feature_config = FeatureInfo()
@@ -96,6 +102,7 @@ class FeatureTransform:
 
         if not return_item_befor_padding: self.check_robot_config(robot_config)
 
+        self.data_config = data_config
         self.model_config = model_config
         self.tokenizer = processor.tokenizer if processor is not None else None
         self.processor = processor
@@ -373,6 +380,26 @@ class FeatureTransform:
         return out_item
 
 
+    def action_loss_mask(self, item, joint_mask):
+        """Select right-side targets without changing structural/inference masks."""
+        expected_dims = {'arm.position': 14, 'effector.position': 2}
+        mask = torch.zeros_like(joint_mask, dtype=torch.bool)
+        offset = 0
+        for joint in self.feature_config.joints:
+            width = self.feature_config.joints_max_dim[joint]
+            if joint in expected_dims:
+                key = f'action.{joint}'
+                expected = expected_dims[joint]
+                if key not in item or item[key].shape[-1] != expected or width < expected:
+                    raise ValueError(f'right_arm_loss_only requires {key} with {expected} dimensions')
+                mask[offset + expected // 2:offset + expected] = True
+            offset += width
+        if offset > mask.numel() or not set(expected_dims).issubset(self.feature_config.joints):
+            raise ValueError('right_arm_loss_only requires both arm.position and effector.position within max_action_dim')
+        return mask & joint_mask
+
+
+
     def apply(self, item, policy_eval=False):
         w_action = not policy_eval
         if w_action:
@@ -465,6 +492,10 @@ class FeatureTransform:
         assert self.model_config.max_action_dim >= chunk_joint_mask.shape[-1], f"max_action_dim is smaller than the action joint dimension: {self.model_config.max_action_dim} < {chunk_joint_mask.shape[-1]}"
         chunk_joint_mask = F.pad(chunk_joint_mask, (0, self.model_config.max_action_dim - chunk_joint_mask.shape[-1])).to(dtype=torch.bool)
         
+        action_loss_mask = None
+        if w_action and getattr(self.data_config, 'right_arm_loss_only', False):
+            action_loss_mask = self.action_loss_mask(item, action_joint_mask)
+
         future_video_effective_fps = batch_dict.get('future_video_effective_fps')
         del batch_dict
         batch_dict = {
@@ -479,6 +510,8 @@ class FeatureTransform:
                 'state_joint_mask': state_joint_mask,
                 'action_joint_mask': action_joint_mask,
             }
+        if action_loss_mask is not None:
+            batch_dict['action_loss_mask'] = action_loss_mask
         if future_video_effective_fps is not None:
             batch_dict['future_video_effective_fps'] = future_video_effective_fps
         if image_grid_thw is not None:

@@ -46,7 +46,13 @@ class FusedMoeExpertFunction(torch.autograd.Function):
         # MOE Step 3-2: compute the each token's index in result
         # scatter_index shape (batch_size * sequence_len, topk)
         # TODO(wenyawei): opt it
-        scatter_index = expert_index.flatten().argsort(stable=True).argsort().int().view(expert_index.shape)
+        # Invert the stable permutation in linear time. The second argsort in
+        # the original expression sorts a permutation of unique positions, so
+        # scattering the positions produces exactly the same inverse mapping.
+        order = expert_index.flatten().argsort(stable=True)
+        scatter_index = torch.empty_like(order, dtype=torch.int32)
+        scatter_index.scatter_(0, order, torch.arange(order.numel(), device=order.device, dtype=torch.int32))
+        scatter_index = scatter_index.view(expert_index.shape)
 
         # MOE Step 3-3: compute the result, select tokens by scatter_index, and put them together
         # scatter_output shape (batch_size * sequence_len * topk, hidden_size)
