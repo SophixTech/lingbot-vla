@@ -1,3 +1,4 @@
+import os
 import torch
 from torch import nn
 import torch.nn.functional as F
@@ -295,10 +296,17 @@ def forward_without_grid_thw(
 ) -> torch.Tensor:
     hidden_states = self.patch_embed(hidden_states)
 
-    if pos_embeds is None or position_embeddings is None or cu_seqlens is None or max_seqlen is None:
-        pos_embeds, position_embeddings, cu_seqlens, _, max_seqlen = self.preprcess_grid_thw(grid_thw)
-    if pos_embeds is None:
-        pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
+    plan = kwargs.pop("interpolation_plan", None)
+    if plan is not None:
+        from .vision_grid import interpolate_current_weights, interpolate_eager
+        interpolation = (interpolate_eager if os.environ.get("LINGBOT_VISION_EAGER_INTERPOLATION") == "1"
+                         else interpolate_current_weights)
+        pos_embeds = interpolation(self.pos_embed, plan)
+    else:
+        if pos_embeds is None or position_embeddings is None or cu_seqlens is None or max_seqlen is None:
+            pos_embeds, position_embeddings, cu_seqlens, _, max_seqlen = self.preprcess_grid_thw(grid_thw)
+        if pos_embeds is None:
+            pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
 
     hidden_states = hidden_states + pos_embeds
     seq_len, _ = hidden_states.size()

@@ -150,6 +150,8 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
             )
 
         self._install_moe_blocks()
+        self.cache_camera_grid = os.environ.get("LINGBOT_VISION_GRID_CACHE") == "1"
+        self.share_camera_positions = os.environ.get("LINGBOT_VISION_UNIQUE_GRID") == "1"
         self.pos_embeds = None
         self.position_embeddings = None
         self.cu_seqlens = None
@@ -220,26 +222,34 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
         pixel_values: torch.FloatTensor,
         image_grid_thw: torch.LongTensor,
     ):
-        precompute_grid_thw = getattr(self.config, "precompute_grid_thw", False)
-        if precompute_grid_thw and self.position_embeddings is None:
-            (
-                self.pos_embeds,
-                self.position_embeddings,
-                self.cu_seqlens,
-                self.visual_split_sizes,
-                self.visual_max_seqlen,
-            ) = self.qwenvl.visual.preprcess_grid_thw(grid_thw=image_grid_thw)
-        image_embeds, deepstack_image_embeds = self.qwenvl.visual(
-            pixel_values,
-            grid_thw=image_grid_thw,
-            pos_embeds=self.pos_embeds,
-            position_embeddings=self.position_embeddings,
-            cu_seqlens=self.cu_seqlens,
-            max_seqlen=self.visual_max_seqlen,
-        )
-        split_sizes = self.visual_split_sizes
-        if split_sizes is None:
-            split_sizes = (image_grid_thw.prod(-1) // self.qwenvl.visual.spatial_merge_size**2).tolist()
+        if self.cache_camera_grid:
+            from .vision_grid import camera_geometry
+            rope, cu, split_sizes, longest, plan = camera_geometry(
+                self.qwenvl.visual, image_grid_thw, self.share_camera_positions)
+            image_embeds, deepstack_image_embeds = self.qwenvl.visual(
+                pixel_values, grid_thw=image_grid_thw, position_embeddings=rope,
+                cu_seqlens=cu, max_seqlen=longest, interpolation_plan=plan)
+        else:
+            precompute_grid_thw = getattr(self.config, "precompute_grid_thw", False)
+            if precompute_grid_thw and self.position_embeddings is None:
+                (
+                    self.pos_embeds,
+                    self.position_embeddings,
+                    self.cu_seqlens,
+                    self.visual_split_sizes,
+                    self.visual_max_seqlen,
+                ) = self.qwenvl.visual.preprcess_grid_thw(grid_thw=image_grid_thw)
+            image_embeds, deepstack_image_embeds = self.qwenvl.visual(
+                pixel_values,
+                grid_thw=image_grid_thw,
+                pos_embeds=self.pos_embeds,
+                position_embeddings=self.position_embeddings,
+                cu_seqlens=self.cu_seqlens,
+                max_seqlen=self.visual_max_seqlen,
+            )
+            split_sizes = self.visual_split_sizes
+            if split_sizes is None:
+                split_sizes = (image_grid_thw.prod(-1) // self.qwenvl.visual.spatial_merge_size**2).tolist()
         image_chunks = list(torch.split(image_embeds, split_sizes))
         deepstack_chunks = [
             list(torch.split(deepstack_embeds, split_sizes))
